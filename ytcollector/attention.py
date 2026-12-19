@@ -304,7 +304,9 @@ def _video_rows(session: Session, study: str) -> list:
         .where(
             VideoSnapshot.video_id.in_(
                 select(GameVideo.video_id).where(
-                    GameVideo.study == study, GameVideo.title_match.is_(True)
+                    GameVideo.study == study,
+                    GameVideo.title_match.is_(True),
+                    GameVideo.source.is_(None) | (GameVideo.source != "cohort"),
                 )
             ),
         )
@@ -314,7 +316,11 @@ def _video_rows(session: Session, study: str) -> list:
 def _comment_counts(session: Session, study: str) -> dict[str, dict[str, int]]:
     matched_videos = (
         select(GameVideo.video_id)
-        .where(GameVideo.study == study, GameVideo.title_match.is_(True))
+        .where(
+            GameVideo.study == study,
+            GameVideo.title_match.is_(True),
+            GameVideo.source.is_(None) | (GameVideo.source != "cohort"),
+        )
         .distinct()
         .subquery()
     )
@@ -447,7 +453,11 @@ def build(session: Session, study: str, calibrated: bool = False) -> int:
     # Only pairs where the video is about *that* game.
     links = session.execute(
         select(GameVideo.game_id, GameVideo.video_id)
-        .where(GameVideo.study == study, GameVideo.title_match.is_(True))
+        .where(
+            GameVideo.study == study,
+            GameVideo.title_match.is_(True),
+            GameVideo.source.is_(None) | (GameVideo.source != "cohort"),
+        )
         .distinct()
     ).all()
 

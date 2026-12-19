@@ -73,6 +73,7 @@ def eligible_videos(
         VideoSnapshot.collected_at == newest.c.collected_at,
         GameVideo.study == study,
         GameVideo.title_match.is_(True),
+        GameVideo.source.is_(None) | (GameVideo.source != "cohort"),
         VideoSnapshot.comment_count >= min_comments,
         # Collection state lives on the video, never on a snapshot.
         VideoSnapshot.video_id.notin_(
@@ -461,6 +462,27 @@ def enqueue(queue: TaskQueue, videos: list[tuple[str, str, int]]) -> int:
     return len(new_tasks)
 
 
+def _extract_page_rows(video_id: str, response: dict) -> dict[tuple[str, str], dict]:
+    """Turn one commentThreads page into deduplicated comment row dicts."""
+    now = datetime.now(UTC)
+    unique: dict[tuple[str, str], dict] = {}
+    for item in response.get("items") or []:
+        top = ((item.get("snippet") or {}).get("topLevelComment") or {}).get("snippet") or {}
+        published = _parse_time(top.get("publishedAt"))
+        if published is None:
+            continue
+        comment_hash = hash_comment_id(str(item.get("id")))
+        unique[(video_id, comment_hash)] = {
+            "video_id": video_id,
+            "comment_id_hash": comment_hash,
+            "comment_published_at": published,
+            "like_count": top.get("likeCount"),
+            "reply_count": (item.get("snippet") or {}).get("totalReplyCount"),
+            "collected_at": now,
+        }
+    return unique
+
+
 def _store_page(session: Session, video_id: str, response: dict) -> int:
     """Persist one page of threads. Timestamps only.
 
@@ -469,32 +491,29 @@ def _store_page(session: Session, video_id: str, response: dict) -> int:
     would issue a SELECT apiece and keep every object in the session until the
     process ran out of memory.
     """
-    now = datetime.now(UTC)
-    rows = []
-    for item in response.get("items") or []:
-        top = ((item.get("snippet") or {}).get("topLevelComment") or {}).get("snippet") or {}
-        published = _parse_time(top.get("publishedAt"))
-        if published is None:
-            continue
-        rows.append(
-            {
-                "video_id": video_id,
-                "comment_id_hash": hash_comment_id(str(item.get("id"))),
-                "comment_published_at": published,
-                "like_count": top.get("likeCount"),
-                "reply_count": (item.get("snippet") or {}).get("totalReplyCount"),
-                "collected_at": now,
-            }
-        )
-    if not rows:
+    unique = _extract_page_rows(video_id, response)
+    if not unique:
         return 0
-
-    # Deduplicate inside the page too: a repeated id would break the insert.
-    unique: dict[tuple[str, str], dict] = {
-        (row["video_id"], row["comment_id_hash"]): row for row in rows
-    }
     session.execute(_insert_ignoring_duplicates(session), list(unique.values()))
     return len(unique)
+
+
+def _store_page_with_new_count(session: Session, video_id: str, response: dict) -> tuple[int, int]:
+    """Persist one page and return ``(page_valid_count, newly_inserted_count)``."""
+    unique = _extract_page_rows(video_id, response)
+    if not unique:
+        return 0, 0
+    hashes = {comment_hash for _, comment_hash in unique}
+    existing = set(
+        session.scalars(
+            select(Comment.comment_id_hash).where(
+                Comment.video_id == video_id,
+                Comment.comment_id_hash.in_(hashes),
+            )
+        )
+    )
+    session.execute(_insert_ignoring_duplicates(session), list(unique.values()))
+    return len(unique), len(hashes - existing)
 
 
 def _insert_ignoring_duplicates(session: Session) -> Any:
@@ -689,11 +708,13 @@ def collect_video(
     start_page: int = 0,
     on_page: Callable[[str | None], None] | None = None,
     compact: bool = False,
+    incremental: bool = False,
 ) -> tuple[int, str | None, str]:
     """Walk a video's comment pages.
 
     Returns ``(stored, next_page_token, outcome)`` where outcome is ``complete``,
-    ``paused``, ``truncated`` or ``disabled``.
+    ``paused``, ``truncated`` or ``disabled``. When ``incremental`` is true,
+    stops at the first non-empty page whose comment hashes are all already known.
     """
     stored = 0
     pages = max_threads // PAGE_SIZE
@@ -717,16 +738,23 @@ def collect_video(
                 return stored, None, "disabled"
             raise
 
-        stored += _store_page(session, video_id, response)
+        if incremental:
+            total_in_page, new_in_page = _store_page_with_new_count(session, video_id, response)
+            stored += new_in_page
+            stop_known = total_in_page > 0 and new_in_page == 0
+        else:
+            stored += _store_page(session, video_id, response)
+            stop_known = False
+
         page_token = response.get("nextPageToken")
         if on_page is not None:
-            on_page(page_token)
+            on_page(None if stop_known else page_token)
         # Commit each page so a long video does not hold one huge transaction and
         # keeps the resume cursor durable if the next page hits quota.
         # No expunge: the page is bulk-inserted at Core level and creates no ORM
         # objects, while expunging would detach the Task this loop still holds.
         session.commit()
-        if not page_token:
+        if stop_known or not page_token:
             mark_state(session, video_id, complete=True, stored=stored)
             rollup_video_days(session, video_id, compact=compact)
             return stored, None, "complete"
@@ -750,6 +778,7 @@ def run(
     dry_run: bool = False,
     compact: bool = False,
     top_n_per_slice: int | None = None,
+    incremental: bool = False,
 ) -> StageResult:
     queue = TaskQueue(session, study)
     if top_n_per_slice is not None:
@@ -806,6 +835,7 @@ def run(
                 start_page=start_page,
                 on_page=_on_page,
                 compact=compact,
+                incremental=incremental,
             )
             result.items += stored
             result.processed += 1

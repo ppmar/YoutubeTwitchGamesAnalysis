@@ -385,3 +385,35 @@ class VideoCommentDay(Base):
 
     def __repr__(self) -> str:
         return f"<VideoCommentDay {self.video_id} {self.day} n={self.n_comments}>"
+
+
+class CohortVideo(Base):
+    """A recent video enrolled in a calibration cohort (SPEC_CALIBRATION C1).
+
+    Cohort videos are linked in ``game_videos`` with ``source = 'cohort'`` and
+    excluded from study attention tables; they exist solely to measure view and
+    comment dynamics from publication.
+    """
+
+    __tablename__ = "cohort_videos"
+    __table_args__ = (Index("ix_cohort_videos_status", "cohort", "status"),)
+
+    cohort: Mapped[str] = mapped_column(String(64), primary_key=True)
+    video_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+
+    game_id: Mapped[str] = mapped_column(String(128))
+    enrolled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    age_hours_at_enrollment: Mapped[float | None] = mapped_column(Float, nullable=True)
+    discovery_order: Mapped[str] = mapped_column(String(32), default="viewCount")
+    discovery_rank: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    tracking_until: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(16), default="tracking")
+    missed_checks: Mapped[int] = mapped_column(Integer, default=0)
+    last_tracked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    comments_14d_done: Mapped[bool] = mapped_column(Boolean, default=False)
+    comments_final_done: Mapped[bool] = mapped_column(Boolean, default=False)
+
+    def __repr__(self) -> str:
+        return f"<CohortVideo {self.cohort}/{self.video_id} {self.status}>"

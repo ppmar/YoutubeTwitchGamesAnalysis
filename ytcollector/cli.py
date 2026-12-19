@@ -281,6 +281,9 @@ def comments(
     min_comments: Annotated[int, typer.Option("--min-comments")] = 30,
     max_threads_per_video: Annotated[int, typer.Option("--max-threads-per-video")] = 50_000,
     top_n_per_slice: Annotated[int | None, typer.Option("--top-n-per-slice")] = None,
+    incremental: Annotated[
+        bool, typer.Option("--incremental", help="Stop at the first page of known comments.")
+    ] = False,
     limit: Limit = None,
     dry_run: DryRun = False,
 ) -> None:
@@ -306,6 +309,7 @@ def comments(
             dry_run=dry_run,
             compact=bool(settings.get("comments", {}).get("compact_on_complete", True)),
             top_n_per_slice=effective_top_n,
+            incremental=incremental,
         )
     finally:
         scope.__exit__(None, None, None)
@@ -622,6 +626,84 @@ def unlock(
         released = release_stale_locks(session, idle_minutes)
 
     typer.echo(f"unlock: terminated {released} idle session(s) holding an advisory lock")
+
+
+cohort_app = typer.Typer(help="Calibration cohort enrollment and tracking (C1).")
+app.add_typer(cohort_app, name="cohort")
+
+
+@cohort_app.command("enroll")
+def cohort_enroll(
+    cohort: Annotated[str, typer.Option("--cohort")] = "calibration",
+    dry_run: DryRun = False,
+) -> None:
+    """Enroll fresh videos into a calibration cohort."""
+    from ytcollector.stages import cohort as cohort_stage
+
+    _configure_logging()
+    cfg = cohort_stage.load_cohort(cohort)
+    scope, session, client, _ = _runtime(cfg.study)
+    try:
+        result = cohort_stage.enroll(session, client, cfg, dry_run=dry_run)
+    finally:
+        scope.__exit__(None, None, None)
+    state = " (window closed)" if result.window_closed else ""
+    quota_note = " (quota exhausted)" if result.stopped_on_quota else ""
+    typer.echo(
+        f"cohort enroll [{cfg.cohort}]: {result.enrolled} enrolled, "
+        f"{result.search_calls} search calls, {result.video_calls} video calls"
+        f"{state}{quota_note}"
+    )
+
+
+@cohort_app.command("track")
+def cohort_track(
+    cohort: Annotated[str, typer.Option("--cohort")] = "calibration",
+    dry_run: DryRun = False,
+) -> None:
+    """Snapshot tracked cohort videos due under the age schedule."""
+    from ytcollector.stages import cohort as cohort_stage
+
+    _configure_logging()
+    cfg = cohort_stage.load_cohort(cohort)
+    scope, session, client, _ = _runtime(cfg.study)
+    try:
+        result = cohort_stage.track(session, client, cfg, dry_run=dry_run)
+    finally:
+        scope.__exit__(None, None, None)
+    quota_note = " (quota exhausted)" if result.stopped_on_quota else ""
+    typer.echo(
+        f"cohort track [{cfg.cohort}]: {result.tracked} snapshotted, "
+        f"{result.done} done, {result.lost} lost, {result.calls} calls{quota_note}"
+    )
+
+
+@cohort_app.command("status")
+def cohort_status_cmd(
+    cohort: Annotated[str, typer.Option("--cohort")] = "calibration",
+) -> None:
+    """Show calibration cohort enrollment, tracking, and comment progress."""
+    from ytcollector.db import readonly_session_scope
+    from ytcollector.stages import cohort as cohort_stage
+
+    with readonly_session_scope() as session:
+        summary = cohort_stage.cohort_status(session, cohort)
+
+    typer.echo(
+        f"cohort: {summary['cohort']}  total={summary['total']} "
+        f"tracking={summary['tracking']} done={summary['done']} lost={summary['lost']}"
+    )
+    typer.echo(
+        f"snapshots: {summary['snapshotsTotal']} "
+        f"({summary['snapshotsPerVideo']:.2f}/video)  "
+        f"comments_14d={summary['comments14dDone']} "
+        f"comments_final={summary['commentsFinalDone']}"
+    )
+    for game_id, row in sorted(summary["byGame"].items()):
+        typer.echo(
+            f"  {game_id:<28} total={row['total']:>4} "
+            f"tracking={row['tracking']:>4} done={row['done']:>4} lost={row['lost']:>3}"
+        )
 
 
 def _add_genres() -> None:

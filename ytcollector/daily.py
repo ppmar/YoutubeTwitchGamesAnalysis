@@ -25,10 +25,11 @@ from sqlalchemy.orm import Session
 from ytcollector import attention as attention_module
 from ytcollector import tables
 from ytcollector.client import YouTubeClient
-from ytcollector.config import StudyConfig
-from ytcollector.models import GameVideo, VideoSnapshot
+from ytcollector.config import ConfigError, StudyConfig
+from ytcollector.models import CohortVideo, GameVideo, VideoSnapshot
 from ytcollector.planning import day_estimate
 from ytcollector.stages import channels as channels_stage
+from ytcollector.stages import cohort as cohort_stage
 from ytcollector.stages import comments as comments_stage
 from ytcollector.stages import search as search_stage
 from ytcollector.stages import videos as videos_stage
@@ -50,6 +51,9 @@ class DailySummary:
     channels: int = 0
     comments: int = 0
     refreshed: int = 0
+    cohort_enrolled: int = 0
+    cohort_tracked: int = 0
+    cohort_comments: int = 0
     game_months: int = 0
     attention_rows: int = 0
     slices_remaining: int = 0
@@ -59,6 +63,12 @@ class DailySummary:
 
     def as_line(self) -> str:
         mode = " [dry run]" if self.dry_run else ""
+        cohort_part = (
+            f" cohort_enrolled={self.cohort_enrolled} cohort_tracked={self.cohort_tracked}"
+            f" cohort_comments={self.cohort_comments}"
+            if (self.cohort_enrolled or self.cohort_tracked or self.cohort_comments)
+            else ""
+        )
         return (
             f"daily{mode} study={self.study} "
             f"search_calls={self.search_calls} slices={self.search_slices} "
@@ -66,6 +76,7 @@ class DailySummary:
             f"refreshed={self.refreshed} game_months={self.game_months} "
             f"attention={self.attention_rows} "
             f"slices_remaining={self.slices_remaining} days_remaining={self.days_remaining}"
+            f"{cohort_part}"
         )
 
 
@@ -97,7 +108,10 @@ def videos_due_for_refresh(
         .where(
             VideoSnapshot.video_id.in_(
                 select(GameVideo.video_id).where(GameVideo.study == study)
-            )
+            ),
+            VideoSnapshot.video_id.notin_(
+                select(CohortVideo.video_id).where(CohortVideo.status == "tracking")
+            ),
         )
         .group_by(VideoSnapshot.video_id)
         .subquery()
@@ -128,6 +142,22 @@ def run(
     if recovered:
         logger.info("recovered %d orphaned tasks", recovered)
     session.commit()
+
+    # Step 0 - calibration cohort runs before main search so missed days are not lost.
+    cohort_cfg: cohort_stage.CohortConfig | None = None
+    try:
+        candidate = cohort_stage.load_cohort("calibration")
+        if candidate.study == name:
+            cohort_cfg = candidate
+    except ConfigError:
+        cohort_cfg = None
+    if cohort_cfg is not None:
+        summary.cohort_enrolled = cohort_stage.enroll(
+            session, client, cohort_cfg, dry_run=dry_run
+        ).enrolled
+        summary.cohort_tracked = cohort_stage.track(
+            session, client, cohort_cfg, dry_run=dry_run
+        ).tracked
 
     # Step 1 - search, until the search counter is empty.
     slices = search_stage.plan(
@@ -172,13 +202,18 @@ def run(
             max_db_bytes,
         )
     else:
+        reserve = int(settings.get("quota", {}).get("units_reserve", 1_000))
+        if cohort_cfg is not None:
+            summary.cohort_comments = cohort_stage.collect_cohort_comments(
+                session, client, cohort_cfg, reserve=reserve, dry_run=dry_run
+            ).items
         summary.comments = comments_stage.run(
             session, client, name,
             min_comments=int(settings.get("comments", {}).get("min_comments", 30)),
             max_threads_per_video=int(
                 settings.get("comments", {}).get("max_threads_per_video", 50_000)
             ),
-            reserve=int(settings.get("quota", {}).get("units_reserve", 1_000)),
+            reserve=reserve,
             dry_run=dry_run,
             compact=bool(settings.get("comments", {}).get("compact_on_complete", True)),
             top_n_per_slice=int(settings.get("comments", {}).get("top_n_per_slice", 10)),

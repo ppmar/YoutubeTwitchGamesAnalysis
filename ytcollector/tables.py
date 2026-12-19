@@ -83,7 +83,10 @@ def game_video_links(session: Session, study: str, matching_only: bool = True) -
     ``matching_only`` keeps the pairs where the video is about that game, which is
     decided per pair rather than per snapshot (SPEC_FIXES 1.1).
     """
-    query = select(GameVideo.game_id, GameVideo.video_id).where(GameVideo.study == study)
+    query = select(GameVideo.game_id, GameVideo.video_id).where(
+        GameVideo.study == study,
+        GameVideo.source.is_(None) | (GameVideo.source != "cohort"),
+    )
     if matching_only:
         query = query.where(GameVideo.title_match.is_(True))
     rows = session.execute(query.distinct()).all()

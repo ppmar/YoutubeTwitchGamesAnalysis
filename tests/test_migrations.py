@@ -61,4 +61,23 @@ def test_comment_days_migration_backfills_and_adds_schema_objects(
     assert {"search_at_exhaustion", "units_at_exhaustion"} <= quota_cols
     game_video_indexes = {idx["name"] for idx in inspector.get_indexes("game_videos")}
     assert "ix_game_videos_video_id" in game_video_indexes
+    assert "cohort_videos" in inspector.get_table_names()
+    cohort_cols = {c["name"] for c in inspector.get_columns("cohort_videos")}
+    assert {
+        "cohort",
+        "video_id",
+        "game_id",
+        "enrolled_at",
+        "age_hours_at_enrollment",
+        "discovery_order",
+        "discovery_rank",
+        "tracking_until",
+        "status",
+        "missed_checks",
+        "last_tracked_at",
+        "comments_14d_done",
+        "comments_final_done",
+    } <= cohort_cols
+    cohort_indexes = {idx["name"] for idx in inspector.get_indexes("cohort_videos")}
+    assert "ix_cohort_videos_status" in cohort_indexes
     engine.dispose()

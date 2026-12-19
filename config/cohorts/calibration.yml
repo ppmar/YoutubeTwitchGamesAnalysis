@@ -1,0 +1,21 @@
+cohort: calibration
+study: battle_royale
+games:
+  - fortnite
+  - apex-legends
+  - call-of-duty-warzone
+  - pubg
+  - fall-guys
+enrollment_days: 14
+videos_per_game_per_day: 10
+discovery:
+  window_hours: 48
+  order: viewCount
+tracking_days: 56
+snapshot_schedule:
+  - {until_age: 14, every: 1}
+  - {until_age: 28, every: 2}
+  - {until_age: 56, every: 7}
+budget:
+  search_calls_per_day: 6
+  units_per_day: 500

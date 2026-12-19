@@ -280,15 +280,35 @@ def collect_state(session: Session, study: str) -> dict[str, Any]:
     total_slices = max(len(planned), sum(progress.values()))
     done = progress["done"]
 
-    videos = _scalar(session, VideoSnapshot.__table__)
+    study_video_filter = GameVideo.source.is_(None) | (GameVideo.source != "cohort")
+    non_cohort_video_ids = (
+        select(GameVideo.video_id)
+        .where(GameVideo.study == study, study_video_filter)
+        .distinct()
+    )
+    cohort_only_video_ids = (
+        select(GameVideo.video_id)
+        .where(GameVideo.study == study, GameVideo.source == "cohort")
+        .except_(non_cohort_video_ids)
+    )
+    videos = _scalar(
+        session, VideoSnapshot.__table__, VideoSnapshot.video_id.notin_(cohort_only_video_ids)
+    )
     distinct_videos = int(
-        session.scalar(select(func.count(func.distinct(VideoSnapshot.video_id)))) or 0
+        session.scalar(
+            select(func.count(func.distinct(VideoSnapshot.video_id))).where(
+                VideoSnapshot.video_id.notin_(cohort_only_video_ids)
+            )
+        )
+        or 0
     )
     # Matching is per (game, video) pair, so a video counts as matched once.
     matched = int(
         session.scalar(
             select(func.count(func.distinct(GameVideo.video_id))).where(
-                GameVideo.study == study, GameVideo.title_match.is_(True)
+                GameVideo.study == study,
+                GameVideo.title_match.is_(True),
+                study_video_filter,
             )
         )
         or 0
@@ -372,7 +392,11 @@ def collect_state(session: Session, study: str) -> dict[str, Any]:
     quota_warnings = exhaustion_warnings(quota, limits)
     matched_videos_sq = (
         select(GameVideo.video_id)
-        .where(GameVideo.study == study, GameVideo.title_match.is_(True))
+        .where(
+            GameVideo.study == study,
+            GameVideo.title_match.is_(True),
+            study_video_filter,
+        )
         .distinct()
         .subquery()
     )
@@ -504,7 +528,9 @@ def collect_state(session: Session, study: str) -> dict[str, Any]:
         "counts": {
             "games": len(enabled),
             "gamesTotal": len(roster),
-            "links": _scalar(session, GameVideo.__table__, GameVideo.study == study),
+            "links": _scalar(
+                session, GameVideo.__table__, GameVideo.study == study, study_video_filter
+            ),
             "videos": distinct_videos,
             "snapshots": videos,
             "matched": matched,
