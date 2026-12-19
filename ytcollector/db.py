@@ -27,7 +27,10 @@ def get_engine(url: str | None = None, echo: bool = False) -> Engine:
     target = url or database_url()
     engine = _engines.get(target)
     if engine is None:
-        engine = create_engine(target, echo=echo, future=True)
+        kwargs: dict[str, object] = {"echo": echo, "future": True, "pool_pre_ping": True}
+        if not target.startswith("sqlite"):
+            kwargs["pool_recycle"] = 1800
+        engine = create_engine(target, **kwargs)
         _engines[target] = engine
     return engine
 
@@ -55,6 +58,19 @@ def session_scope(url: str | None = None) -> Iterator[Session]:
         session.rollback()
         raise
     finally:
+        session.close()
+
+
+@contextmanager
+def readonly_session_scope(url: str | None = None) -> Iterator[Session]:
+    """Yield a session that always rolls back and never commits."""
+    engine = get_engine(url)
+    factory = sessionmaker(bind=engine, future=True)
+    session = factory()
+    try:
+        yield session
+    finally:
+        session.rollback()
         session.close()
 
 
@@ -131,13 +147,15 @@ def execution_lock(session: Session, name: str = DEFAULT_LOCK_NAME) -> Iterator[
         return
 
     key = _lock_key(name)
-    acquired = session.execute(
-        text("SELECT pg_try_advisory_lock(:key)"), {"key": key}
-    ).scalar_one()
-    if not acquired:
-        raise LockNotAcquired(f"another run holds the {name!r} lock")
-    try:
-        yield
-    finally:
-        session.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": key})
-        session.commit()
+    # Pin the advisory lock to one dedicated autocommit connection so intermediate
+    # session.commit() calls can never release or swap the lock-holding backend.
+    with session.get_bind().connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+        acquired = conn.execute(
+            text("SELECT pg_try_advisory_lock(:key)"), {"key": key}
+        ).scalar_one()
+        if not acquired:
+            raise LockNotAcquired(f"another run holds the {name!r} lock")
+        try:
+            yield
+        finally:
+            conn.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": key})

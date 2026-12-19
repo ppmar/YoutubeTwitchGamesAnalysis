@@ -157,6 +157,26 @@ class QuotaTracker:
         row.updated_at = utcnow()
         self.session.flush()
 
+    def peek(self, day: str | None = None, now: datetime | None = None) -> dict[str, Any]:
+        """Read today's quota counters without creating a missing ledger row."""
+        day = day or pacific_date(now)
+        row = self.session.get(QuotaLedger, day)
+        search_calls = row.search_calls if row is not None else 0
+        units = row.units if row is not None else 0
+        search_exhausted = bool(row.search_exhausted) if row is not None else False
+        units_exhausted = bool(row.units_exhausted) if row is not None else False
+        return {
+            "quota_date": day,
+            "search_calls": search_calls,
+            "search_remaining": (
+                0 if search_exhausted else max(0, self.limits.usable_search_calls - search_calls)
+            ),
+            "units": units,
+            "units_remaining": 0 if units_exhausted else max(0, self.limits.usable_units - units),
+            "search_exhausted": search_exhausted,
+            "units_exhausted": units_exhausted,
+        }
+
     def summary(self, now: datetime | None = None) -> dict[str, Any]:
         row = self.ledger(now=now)
         return {

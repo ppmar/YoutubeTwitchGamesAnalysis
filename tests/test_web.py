@@ -15,7 +15,6 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from ytcollector.models import Game
 from ytcollector.quota import PACIFIC
 from ytcollector.web import app as web
 
@@ -73,13 +72,41 @@ class TestItNeverSpends:
         assert client.get("/api/state").status_code == 200
 
     def test_nothing_is_written(self, client: TestClient) -> None:
-        engine = create_engine(os.environ["DATABASE_URL"], future=True)
-        with sessionmaker(bind=engine, future=True)() as session:
-            before = len(list(session.scalars(__import__("sqlalchemy").select(Game))))
-        client.get("/api/state")
-        with sessionmaker(bind=engine, future=True)() as session:
-            after = len(list(session.scalars(__import__("sqlalchemy").select(Game))))
-        assert before == after
+        from sqlalchemy import event
+
+        from ytcollector.db import get_engine
+
+        web.clear_state_cache()
+        engine = get_engine(os.environ["DATABASE_URL"])
+        writes: list[str] = []
+
+        def record(conn, cursor, statement, parameters, context, executemany):  # type: ignore[no-untyped-def]
+            verb = statement.lstrip().split(None, 1)[0].upper() if statement.strip() else ""
+            if verb in {"INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP", "REPLACE"}:
+                writes.append(statement)
+
+        event.listen(engine, "before_cursor_execute", record)
+        try:
+            assert client.get("/").status_code == 200
+            web.clear_state_cache()
+            assert client.get("/api/state").status_code == 200
+            assert client.get("/export/games.csv").status_code == 200
+        finally:
+            event.remove(engine, "before_cursor_execute", record)
+
+        assert writes == []
+
+    def test_quota_peek_does_not_create_a_ledger_row(self, session: object) -> None:
+        from sqlalchemy import func, select
+
+        from ytcollector.models import QuotaLedger
+        from ytcollector.quota import QuotaLimits, QuotaTracker
+
+        tracker = QuotaTracker(session, QuotaLimits(100, 10_000, 0.05))  # type: ignore[arg-type]
+        snap = tracker.peek()
+        assert snap["search_calls"] == 0
+        assert snap["search_remaining"] == 95
+        assert session.scalar(select(func.count()).select_from(QuotaLedger)) == 0  # type: ignore[attr-defined]
 
 
 class TestQuotaReset:
@@ -209,3 +236,77 @@ class TestAssetVersioning:
         response = client.get(f"/static/app.js?v={web.asset_version()}")
         assert response.status_code == 200
         assert "Collecteur Procom" in response.text
+
+
+class TestCoverageAndLiveness:
+    def test_videos_with_comments_counts_only_complete_histories(
+        self, client: TestClient
+    ) -> None:
+        from ytcollector.models import GameVideo, VideoCommentState, VideoSnapshot
+
+        engine = create_engine(os.environ["DATABASE_URL"], future=True)
+        now = datetime.now(UTC)
+        with sessionmaker(bind=engine, future=True)() as session:
+            for vid, complete, truncated, disabled in (
+                ("c_ok", True, False, False),
+                ("c_part", False, False, False),
+                ("c_trunc", False, True, False),
+                ("c_dis", False, False, True),
+            ):
+                session.add(GameVideo(
+                    study="battle_royale", game_id="fortnite", video_id=vid,
+                    period_start="2020-01-01", source="search", title_match=True,
+                ))
+                session.add(VideoSnapshot(
+                    video_id=vid, collected_at=now, channel_id="UC1",
+                    published_at=now, view_count=1000, comment_count=100,
+                ))
+                session.add(VideoCommentState(
+                    video_id=vid, complete=complete, truncated=truncated,
+                    disabled=disabled, n_stored=50,
+                ))
+            session.commit()
+
+        web.clear_state_cache()
+        state = client.get("/api/state").json()
+        assert state["counts"]["videosWithComments"] == 1
+        assert state["counts"]["videosPartial"] == 1
+        assert state["counts"]["videosTruncated"] == 1
+        assert state["counts"]["videosDisabled"] == 1
+        assert state["counts"]["eligibleForComments"] == 4
+
+    def test_collector_health_reports_stalled_after_36h(self, client: TestClient) -> None:
+        from datetime import timedelta
+
+        from ytcollector.models import QuotaLedger, Task
+
+        engine = create_engine(os.environ["DATABASE_URL"], future=True)
+        with sessionmaker(bind=engine, future=True)() as session:
+            session.add(Task(
+                study="battle_royale", kind="search", task_key="fortnite:2020-01-01",
+                payload={}, priority=0, status="done",
+            ))
+            session.add(QuotaLedger(
+                quota_date="2026-11-22", search_calls=95, units=9000,
+                updated_at=datetime.now(UTC) - timedelta(hours=72),
+            ))
+            session.commit()
+
+        web.clear_state_cache()
+        resp = client.get("/healthz/collector")
+        assert resp.status_code == 503
+        assert resp.json()["stalled"] is True
+        state = client.get("/api/state").json()
+        assert "à l'arrêt" in state["stateLabel"]
+
+    def test_collector_health_is_ok_when_not_started(self, client: TestClient) -> None:
+        web.clear_state_cache()
+        resp = client.get("/healthz/collector")
+        assert resp.status_code == 200
+        assert resp.json()["stalled"] is False
+
+    def test_dockerfile_skips_migrations_for_web_role(self) -> None:
+        from pathlib import Path
+
+        text = Path("Dockerfile").read_text(encoding="utf-8")
+        assert 'if [ \\"${YTC_ROLE:-daily}\\" = \\"serve\\" ]; then exec ytc serve;' in text

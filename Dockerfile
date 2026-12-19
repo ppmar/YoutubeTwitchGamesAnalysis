@@ -24,4 +24,4 @@ USER ytc
 # build settings: the cron service leaves YTC_ROLE unset and runs one collection
 # then exits (a process that never returns blocks every following cron run); the
 # web service sets YTC_ROLE=serve and stays up.
-CMD ["sh", "-c", "alembic upgrade head && ytc ${YTC_ROLE:-daily}"]
+CMD ["sh", "-c", "if [ \"${YTC_ROLE:-daily}\" = \"serve\" ]; then exec ytc serve; else alembic upgrade head && exec ytc \"${YTC_ROLE:-daily}\"; fi"]

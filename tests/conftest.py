@@ -121,4 +121,5 @@ def client(tmp_path: object, monkeypatch: pytest.MonkeyPatch, twitch_csv: object
     monkeypatch.setenv("DATABASE_URL", url)
     monkeypatch.setenv("YTC_STUDY", "battle_royale")
     web.twitch_frame.cache_clear()
+    web.clear_state_cache()
     return TestClient(web.app)

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import io
 import os
+import threading
+import time
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
@@ -22,8 +24,8 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ytcollector import tables
-from ytcollector.config import load_settings, load_study
-from ytcollector.db import session_scope
+from ytcollector.config import database_url, load_settings, load_study
+from ytcollector.db import readonly_session_scope
 from ytcollector.games import load_twitch_months
 from ytcollector.models import (
     ChannelSnapshot,
@@ -31,6 +33,8 @@ from ytcollector.models import (
     Game,
     GameMonth,
     GameVideo,
+    QuotaLedger,
+    VideoCommentState,
     VideoSnapshot,
 )
 from ytcollector.planning import day_estimate
@@ -41,6 +45,42 @@ from ytcollector.web import matrix_view
 
 HERE = Path(__file__).resolve().parent
 LEADERS = ["fortnite", "call-of-duty-warzone", "apex-legends", "pubg"]
+DEFAULT_CACHE_TTL = 300.0
+STALL_AFTER_HOURS = 36.0
+_state_cache_lock = threading.Lock()
+_state_cache: dict[tuple[str, str, bool], tuple[float, dict[str, Any]]] = {}
+
+
+def _cache_ttl() -> float:
+    raw = os.environ.get("YTC_WEB_CACHE_TTL", str(DEFAULT_CACHE_TTL))
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return DEFAULT_CACHE_TTL
+
+
+def clear_state_cache() -> None:
+    """Drop the in-process state cache (used by tests)."""
+    with _state_cache_lock:
+        _state_cache.clear()
+
+
+def get_cached_state(study: str) -> dict[str, Any]:
+    """Return ``collect_state`` from a short TTL cache, reading in rollback-only mode."""
+    ttl = _cache_ttl()
+    key = (database_url(), study, matrix_view.is_enabled())
+    if ttl > 0:
+        now = time.monotonic()
+        with _state_cache_lock:
+            entry = _state_cache.get(key)
+            if entry is not None and (now - entry[0]) < ttl:
+                return entry[1]
+    with readonly_session_scope() as session:
+        state = collect_state(session, study)
+    if ttl > 0:
+        with _state_cache_lock:
+            _state_cache[key] = (time.monotonic(), state)
+    return state
 
 app = FastAPI(title="Collecteur Procom", docs_url=None, redoc_url=None)
 app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
@@ -182,7 +222,7 @@ def collect_state(session: Session, study: str) -> dict[str, Any]:
     settings = load_settings()
     config = load_study(study)
     limits = QuotaLimits.from_settings(settings)
-    quota = QuotaTracker(session, limits).summary()
+    quota = QuotaTracker(session, limits).peek()
 
     roster = list(session.scalars(select(Game).where(Game.study == study)))
     enabled = [g for g in roster if g.enabled]
@@ -269,6 +309,103 @@ def collect_state(session: Session, study: str) -> dict[str, Any]:
     reset = next_quota_reset(now)
     hours_left, minutes_left = divmod(int((reset - now).total_seconds()) // 60, 60)
 
+    min_comments = int(settings.get("comments", {}).get("min_comments", 30))
+    matched_videos_sq = (
+        select(GameVideo.video_id)
+        .where(GameVideo.study == study, GameVideo.title_match.is_(True))
+        .distinct()
+        .subquery()
+    )
+    latest_snap_sq = (
+        select(VideoSnapshot.video_id, func.max(VideoSnapshot.collected_at).label("collected_at"))
+        .group_by(VideoSnapshot.video_id)
+        .subquery()
+    )
+    eligible_for_comments = int(
+        session.scalar(
+            select(func.count(func.distinct(VideoSnapshot.video_id)))
+            .join(latest_snap_sq, VideoSnapshot.video_id == latest_snap_sq.c.video_id)
+            .join(matched_videos_sq, VideoSnapshot.video_id == matched_videos_sq.c.video_id)
+            .where(
+                VideoSnapshot.collected_at == latest_snap_sq.c.collected_at,
+                VideoSnapshot.comment_count >= min_comments,
+            )
+        )
+        or 0
+    )
+    complete_videos = int(
+        session.scalar(
+            select(func.count(func.distinct(VideoCommentState.video_id)))
+            .join(matched_videos_sq, VideoCommentState.video_id == matched_videos_sq.c.video_id)
+            .where(
+                VideoCommentState.complete.is_(True),
+                VideoCommentState.truncated.is_(False),
+                VideoCommentState.disabled.is_(False),
+            )
+        )
+        or 0
+    )
+    truncated_videos = int(
+        session.scalar(
+            select(func.count(func.distinct(VideoCommentState.video_id)))
+            .join(matched_videos_sq, VideoCommentState.video_id == matched_videos_sq.c.video_id)
+            .where(VideoCommentState.truncated.is_(True))
+        )
+        or 0
+    )
+    disabled_videos = int(
+        session.scalar(
+            select(func.count(func.distinct(VideoCommentState.video_id)))
+            .join(matched_videos_sq, VideoCommentState.video_id == matched_videos_sq.c.video_id)
+            .where(VideoCommentState.disabled.is_(True))
+        )
+        or 0
+    )
+    partial_videos = int(
+        session.scalar(
+            select(func.count(func.distinct(VideoCommentState.video_id)))
+            .join(matched_videos_sq, VideoCommentState.video_id == matched_videos_sq.c.video_id)
+            .where(
+                VideoCommentState.complete.is_(False),
+                VideoCommentState.truncated.is_(False),
+                VideoCommentState.disabled.is_(False),
+                VideoCommentState.n_stored > 0,
+            )
+        )
+        or 0
+    )
+
+    last_activity = session.scalar(
+        select(func.max(QuotaLedger.updated_at)).where(
+            (QuotaLedger.search_calls > 0) | (QuotaLedger.units > 0)
+        )
+    )
+    if last_activity is not None and last_activity.tzinfo is None:
+        last_activity = last_activity.replace(tzinfo=UTC)
+    hours_since_activity = (
+        round(max(0.0, (now - last_activity).total_seconds() / 3600.0), 1)
+        if last_activity is not None
+        else None
+    )
+    stalled = bool(
+        done > 0
+        and done < total_slices
+        and (hours_since_activity is None or hours_since_activity > STALL_AFTER_HOURS)
+    )
+    if stalled:
+        age = (
+            f" · aucune activité depuis {int(hours_since_activity)} h"
+            if hours_since_activity is not None
+            else " · aucune activité récente"
+        )
+        state_label = f"collecte à l'arrêt{age}"
+    else:
+        state_label = (
+            ("collecte en cours" if done else "en veille")
+            + f" · {quota['search_remaining']} appels restants"
+            + f" sur {limits.usable_search_calls} aujourd'hui"
+        )
+
     return {
         "study": study,
         "genresLocal": matrix_view.is_enabled(),
@@ -278,11 +415,12 @@ def collect_state(session: Session, study: str) -> dict[str, Any]:
         # only turns the countdown into a live one.
         "generatedLabel": now.astimezone(PACIFIC).strftime("%d/%m/%Y à %H:%M")
         + " heure du Pacifique",
-        "stateLabel": (
-            ("collecte en cours" if done else "en veille")
-            + f" · {quota['search_remaining']} appels restants"
-            + f" sur {limits.usable_search_calls} aujourd'hui"
-        ),
+        "stateLabel": state_label,
+        "collector": {
+            "lastActivityAt": last_activity.isoformat() if last_activity is not None else None,
+            "hoursSinceActivity": hours_since_activity,
+            "stalled": stalled,
+        },
         "quota": {
             **quota,
             "searchPerDay": limits.usable_search_calls,
@@ -313,24 +451,12 @@ def collect_state(session: Session, study: str) -> dict[str, Any]:
                 session.scalar(select(func.count(func.distinct(ChannelSnapshot.channel_id)))) or 0
             ),
             "comments": _scalar(session, Comment.__table__),
-            # The share of videos whose comment history was collected is what
-            # decides whether the attention score means anything: without it,
-            # share_method_a cannot be read.
-            "videosWithComments": int(
-                session.scalar(select(func.count(func.distinct(Comment.video_id)))) or 0
-            ),
-            "eligibleForComments": int(
-                session.scalar(
-                    select(func.count(func.distinct(GameVideo.video_id)))
-                    .join(VideoSnapshot, VideoSnapshot.video_id == GameVideo.video_id)
-                    .where(
-                        GameVideo.study == study,
-                        GameVideo.title_match.is_(True),
-                        VideoSnapshot.comment_count >= 30,
-                    )
-                )
-                or 0
-            ),
+            # Only complete, non-truncated histories qualify for method A.
+            "videosWithComments": complete_videos,
+            "videosPartial": partial_videos,
+            "videosTruncated": truncated_videos,
+            "videosDisabled": disabled_videos,
+            "eligibleForComments": eligible_for_comments,
         },
         "games": [
             {
@@ -358,8 +484,7 @@ def collect_state(session: Session, study: str) -> dict[str, Any]:
 
 @app.get("/api/state")
 def api_state() -> JSONResponse:
-    with session_scope() as session:
-        return JSONResponse(collect_state(session, current_study()))
+    return JSONResponse(get_cached_state(current_study()))
 
 
 EXPORTS = {
@@ -415,7 +540,7 @@ def export_csv(name: str):  # type: ignore[no-untyped-def]
         raise HTTPException(status_code=404, detail=f"unknown export: {name}")
 
     study = current_study()
-    with session_scope() as session:
+    with readonly_session_scope() as session:
         frame = _export_frame(session, study, name)
 
     buffer = io.StringIO()
@@ -443,9 +568,10 @@ def api_genres_matrix(
         payload = matrix_view.read_submatrix(
             games=games, tags=tags, tag_query=tag, appid=appid
         )
-    except (OSError, ValueError, KeyError, ImportError) as error:
-        # A malformed or unreadable local file must not take the page down.
-        payload = {"available": False, "reason": "unreadable", "detail": str(error)}
+    except (OSError, ValueError, KeyError, ImportError):
+        # A malformed or unreadable local file must not take the page down or
+        # leak local filesystem paths or exception details.
+        payload = {"available": False, "reason": "unreadable", "detail": "local matrix unreadable"}
     return JSONResponse(payload)
 
 
@@ -454,10 +580,17 @@ def healthz() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/healthz/collector")
+def healthz_collector() -> JSONResponse:
+    collector = get_cached_state(current_study())["collector"]
+    if collector["stalled"]:
+        return JSONResponse(status_code=503, content={"status": "stalled", **collector})
+    return JSONResponse(status_code=200, content={"status": "ok", **collector})
+
+
 @app.get("/")
 def index(request: Request):  # type: ignore[no-untyped-def]
-    with session_scope() as session:
-        state = collect_state(session, current_study())
+    state = get_cached_state(current_study())
     return templates.TemplateResponse(
         request, "index.html", {"state": state, "assets": asset_version()}
     )

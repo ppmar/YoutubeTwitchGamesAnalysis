@@ -70,9 +70,16 @@
   /* ---- status strip ---------------------------------------------------- */
 
   function renderStrip() {
-    var q = state.quota, p = state.progress;
+    var q = state.quota, p = state.progress, col = state.collector || {};
     var node = $("[data-state-label]");
     node.replaceChildren();
+    if (col.stalled) {
+      var age = col.hoursSinceActivity !== null && col.hoursSinceActivity !== undefined
+        ? " · aucune activité depuis " + Math.floor(col.hoursSinceActivity) + " h"
+        : " · aucune activité récente";
+      node.append(document.createTextNode("collecte à l'arrêt" + age));
+      return;
+    }
     var working = p.done > 0;
     node.append(
       document.createTextNode(working ? "collecte en cours · " : "en veille · "),
