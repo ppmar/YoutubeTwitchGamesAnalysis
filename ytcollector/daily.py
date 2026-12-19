@@ -181,6 +181,7 @@ def run(
             reserve=int(settings.get("quota", {}).get("units_reserve", 1_000)),
             dry_run=dry_run,
             compact=bool(settings.get("comments", {}).get("compact_on_complete", True)),
+            top_n_per_slice=int(settings.get("comments", {}).get("top_n_per_slice", 10)),
         ).items
 
     # Rebuild, which needs no network at all.

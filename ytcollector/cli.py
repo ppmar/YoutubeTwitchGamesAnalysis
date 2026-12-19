@@ -128,17 +128,55 @@ def plan(
     games: Games = None,
     limit: Limit = None,
     pages_per_slice: Annotated[int, typer.Option("--pages-per-slice")] = 1,
+    comments: Annotated[
+        bool, typer.Option("--comments", help="Estimate comment sampling cost (F6).")
+    ] = False,
 ) -> None:
     """Show pending slices, cost per quota counter and the estimated number of days."""
     from ytcollector.config import load_settings, load_study
     from ytcollector.db import session_scope
     from ytcollector.planning import day_estimate
     from ytcollector.quota import QuotaLimits
+    from ytcollector.stages import comments as comments_stage
     from ytcollector.stages import search as search_stage
     from ytcollector.tasks import TaskQueue
 
+    settings = load_settings()
+    limits = QuotaLimits.from_settings(settings)
+
+    if comments:
+        c_cfg = settings.get("comments", {})
+        daily_units = max(1, limits.usable_units - limits.units_reserve)
+        with session_scope() as session:
+            report = comments_stage.plan_comment_sample(
+                session,
+                study,
+                min_comments=int(c_cfg.get("min_comments", 30)),
+                max_comments=int(c_cfg.get("max_threads_per_video", 50_000)),
+                top_n_per_slice=int(c_cfg.get("top_n_per_slice", 10)),
+                games=_ids(games),
+                units_per_day=daily_units,
+            )
+        typer.echo(
+            f"study: {study}  top_n_per_slice: {report['top_n_per_slice']}  "
+            f"sample: {report['sample_videos']} videos "
+            f"({report['complete_videos']} complete, {report['remaining_videos']} remaining)"
+        )
+        typer.echo(
+            f"estimated: {report['estimated_units']} units = "
+            f"{report['estimated_days']} days at {report['units_per_day']} units/day"
+        )
+        for game_id, row in sorted(
+            report["by_game"].items(), key=lambda kv: -kv[1]["estimated_units"]
+        ):
+            typer.echo(
+                f"  {game_id:<28} sample={row['sample_videos']:>5} "
+                f"done={row['complete_videos']:>4} rem={row['remaining_videos']:>5} "
+                f"units={row['estimated_units']:>6}"
+            )
+        return
+
     config = load_study(study)
-    limits = QuotaLimits.from_settings(load_settings())
 
     with session_scope() as session:
         slices = search_stage.plan(
@@ -242,6 +280,7 @@ def comments(
     games: Games = None,
     min_comments: Annotated[int, typer.Option("--min-comments")] = 30,
     max_threads_per_video: Annotated[int, typer.Option("--max-threads-per-video")] = 50_000,
+    top_n_per_slice: Annotated[int | None, typer.Option("--top-n-per-slice")] = None,
     limit: Limit = None,
     dry_run: DryRun = False,
 ) -> None:
@@ -252,6 +291,11 @@ def comments(
     scope, session, client, settings = _runtime(study)
     try:
         TaskQueue(session, study).recover_orphans("comments")
+        effective_top_n = (
+            top_n_per_slice
+            if top_n_per_slice is not None
+            else int(settings.get("comments", {}).get("top_n_per_slice", 10))
+        )
         result = comments_stage.run(
             session, client, study,
             min_comments=min_comments,
@@ -261,6 +305,7 @@ def comments(
             limit=limit,
             dry_run=dry_run,
             compact=bool(settings.get("comments", {}).get("compact_on_complete", True)),
+            top_n_per_slice=effective_top_n,
         )
     finally:
         scope.__exit__(None, None, None)

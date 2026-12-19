@@ -19,6 +19,7 @@ PENDING = "pending"
 RUNNING = "running"
 DONE = "done"
 FAILED = "failed"
+SKIPPED = "skipped"
 
 
 class TaskQueue:
@@ -147,4 +148,4 @@ class TaskQueue:
             .group_by(Task.status)
         ).all()
         counts = {status: int(count) for status, count in rows}
-        return {s: counts.get(s, 0) for s in (PENDING, RUNNING, DONE, FAILED)}
+        return {s: counts.get(s, 0) for s in (PENDING, RUNNING, DONE, FAILED, SKIPPED)}

@@ -27,16 +27,18 @@ from sqlalchemy.orm import Session
 from ytcollector.client import ApiError, QuotaExceededError, YouTubeClient
 from ytcollector.models import (
     Comment,
+    Game,
     GameVideo,
     Task,
     VideoCommentDay,
     VideoCommentState,
     VideoSnapshot,
 )
+from ytcollector.planning import _month_index, day_estimate
 from ytcollector.quota import QuotaExhausted
 from ytcollector.stages.search import StageResult
 from ytcollector.stages.videos import _parse_time
-from ytcollector.tasks import PENDING, TaskQueue
+from ytcollector.tasks import PENDING, SKIPPED, TaskQueue
 
 logger = logging.getLogger("ytcollector.comments")
 
@@ -108,6 +110,327 @@ def eligible_videos(
                 seen.add(items[index][1])
                 interleaved.append(items[index])
     return interleaved
+
+
+def _slice_distance(period_start: str, peak_month: str | None) -> int:
+    if not peak_month:
+        return 0
+    return abs(_month_index(period_start) - _month_index(peak_month))
+
+
+def sampled_videos(
+    session: Session,
+    study: str,
+    *,
+    min_comments: int = 30,
+    max_comments: int | None = None,
+    top_n_per_slice: int = 10,
+    games: list[str] | None = None,
+) -> tuple[list[tuple[str, str, int]], set[str]]:
+    """Stratified F6 sample: top ``top_n_per_slice`` videos by views per (game, slice).
+
+    Returns ``(pending_ordered, all_sampled_ids)``. Ordering alternates
+    round-robin across enabled games, walking each game's slices outward from
+    its Twitch peak month and descending by views inside each slice.
+    """
+    if top_n_per_slice <= 0:
+        return [], set()
+
+    newest = (
+        select(VideoSnapshot.video_id, func.max(VideoSnapshot.collected_at).label("collected_at"))
+        .group_by(VideoSnapshot.video_id)
+        .subquery()
+    )
+    filters = [
+        VideoSnapshot.collected_at == newest.c.collected_at,
+        GameVideo.study == study,
+        GameVideo.title_match.is_(True),
+        GameVideo.source != "cohort",
+        Game.study == study,
+        Game.game_id == GameVideo.game_id,
+        Game.enabled.is_(True),
+        VideoSnapshot.comment_count >= min_comments,
+        VideoSnapshot.video_id.notin_(
+            select(VideoCommentState.video_id).where(VideoCommentState.disabled.is_(True))
+        ),
+    ]
+    if max_comments is not None:
+        filters.append(VideoSnapshot.comment_count <= max_comments)
+    if games:
+        filters.append(GameVideo.game_id.in_(games))
+
+    rows = session.execute(
+        select(
+            GameVideo.game_id,
+            GameVideo.period_start,
+            VideoSnapshot.video_id,
+            VideoSnapshot.view_count,
+            Game.peak_month,
+            Game.first_month,
+        )
+        .join(newest, VideoSnapshot.video_id == newest.c.video_id)
+        .join(GameVideo, GameVideo.video_id == VideoSnapshot.video_id)
+        .join(Game, (Game.study == GameVideo.study) & (Game.game_id == GameVideo.game_id))
+        .where(*filters)
+        .distinct()
+    ).all()
+
+    by_slice: dict[tuple[str, str], dict[str, int]] = {}
+    anchor_by_game: dict[str, str | None] = {}
+    for game_id, period_start, video_id, views, peak_month, first_month in rows:
+        key = (game_id, period_start)
+        bucket = by_slice.setdefault(key, {})
+        value = int(views or 0)
+        if video_id not in bucket or value > bucket[video_id]:
+            bucket[video_id] = value
+        anchor_by_game.setdefault(game_id, peak_month or first_month)
+
+    slices_by_game: dict[str, list[str]] = {}
+    for game_id, period_start in by_slice:
+        slices_by_game.setdefault(game_id, []).append(period_start)
+
+    ordered_by_game: dict[str, list[tuple[str, str, int]]] = {}
+    for game_id, periods in slices_by_game.items():
+        peak = anchor_by_game.get(game_id)
+        periods.sort(key=lambda p: (_slice_distance(p, peak), p))
+        game_items: list[tuple[str, str, int]] = []
+        seen_in_game: set[str] = set()
+        for period_start in periods:
+            candidates = sorted(
+                by_slice[(game_id, period_start)].items(),
+                key=lambda kv: (-kv[1], kv[0]),
+            )[:top_n_per_slice]
+            for video_id, views in candidates:
+                if video_id not in seen_in_game:
+                    seen_in_game.add(video_id)
+                    game_items.append((game_id, video_id, views))
+        ordered_by_game[game_id] = game_items
+
+    ordered_sample: list[tuple[str, str, int]] = []
+    seen_global: set[str] = set()
+    max_len = max((len(items) for items in ordered_by_game.values()), default=0)
+    for index in range(max_len):
+        for game_id in sorted(ordered_by_game):
+            items = ordered_by_game[game_id]
+            if index < len(items) and items[index][1] not in seen_global:
+                seen_global.add(items[index][1])
+                ordered_sample.append(items[index])
+
+    all_sampled_ids = {video_id for _, video_id, _ in ordered_sample}
+    finished_ids = set(
+        session.scalars(
+            select(VideoCommentState.video_id).where(
+                VideoCommentState.complete.is_(True) | VideoCommentState.truncated.is_(True)
+            )
+        )
+    )
+    pending_ordered = [item for item in ordered_sample if item[1] not in finished_ids]
+    return pending_ordered, all_sampled_ids
+
+
+def reconcile_queue(
+    queue: TaskQueue,
+    sampled_ids: set[str],
+    ordered_pending: list[tuple[str, str, int]],
+) -> int:
+    """Move out-of-sample pending comment tasks to ``skipped`` and refresh priorities."""
+    priority_by_key = {f"video:{video_id}": idx for idx, (_, video_id, _) in enumerate(ordered_pending)}
+    tasks = list(
+        queue.session.scalars(
+            select(Task).where(
+                Task.study == queue.study,
+                Task.kind == KIND,
+                Task.status.in_([PENDING, SKIPPED]),
+            )
+        )
+    )
+    newly_skipped = 0
+    for task in tasks:
+        video_id = task.task_key.removeprefix("video:")
+        if video_id not in sampled_ids:
+            if task.status == PENDING:
+                task.status = SKIPPED
+                newly_skipped += 1
+        elif task.task_key in priority_by_key:
+            task.priority = priority_by_key[task.task_key]
+            if task.status == SKIPPED:
+                task.status = PENDING
+    queue.session.flush()
+    return newly_skipped
+
+
+def plan_comment_sample(
+    session: Session,
+    study: str,
+    *,
+    min_comments: int = 30,
+    max_comments: int = 50_000,
+    top_n_per_slice: int = 10,
+    games: list[str] | None = None,
+    units_per_day: int = 8_500,
+) -> dict[str, Any]:
+    """Estimate the unit cost and days needed to collect the F6 comment sample."""
+    pending_ordered, all_sampled = sampled_videos(
+        session,
+        study,
+        min_comments=min_comments,
+        max_comments=max_comments,
+        top_n_per_slice=top_n_per_slice,
+        games=games,
+    )
+    newest = (
+        select(VideoSnapshot.video_id, func.max(VideoSnapshot.collected_at).label("collected_at"))
+        .group_by(VideoSnapshot.video_id)
+        .subquery()
+    )
+    counts_by_video: dict[str, int] = {}
+    if all_sampled:
+        for video_id, comment_count in session.execute(
+            select(VideoSnapshot.video_id, VideoSnapshot.comment_count)
+            .join(
+                newest,
+                (VideoSnapshot.video_id == newest.c.video_id)
+                & (VideoSnapshot.collected_at == newest.c.collected_at),
+            )
+            .where(VideoSnapshot.video_id.in_(all_sampled))
+        ).all():
+            counts_by_video[video_id] = int(comment_count or 0)
+
+    complete_ids = set(
+        session.scalars(
+            select(VideoCommentState.video_id).where(
+                VideoCommentState.video_id.in_(all_sampled) if all_sampled else False,
+                VideoCommentState.complete.is_(True),
+                VideoCommentState.truncated.is_(False),
+                VideoCommentState.disabled.is_(False),
+            )
+        )
+    )
+
+    per_game: dict[str, dict[str, int]] = {}
+    pending_set = {video_id for _, video_id, _ in pending_ordered}
+    # Assign each sampled video to the game that claimed it in the queue ordering.
+    assigned_game: dict[str, str] = {}
+    for game_id, video_id, _ in pending_ordered:
+        assigned_game.setdefault(video_id, game_id)
+    if len(assigned_game) < len(all_sampled):
+        for game_id, video_id in session.execute(
+            select(GameVideo.game_id, GameVideo.video_id).where(
+                GameVideo.study == study,
+                GameVideo.title_match.is_(True),
+                GameVideo.source != "cohort",
+                GameVideo.video_id.in_(all_sampled),
+            )
+        ).all():
+            assigned_game.setdefault(video_id, game_id)
+
+    total_units = 0
+    for video_id in sorted(all_sampled):
+        game_id = assigned_game.get(video_id, "unknown")
+        bucket = per_game.setdefault(
+            game_id,
+            {"sample_videos": 0, "complete_videos": 0, "remaining_videos": 0, "estimated_units": 0},
+        )
+        bucket["sample_videos"] += 1
+        if video_id in complete_ids:
+            bucket["complete_videos"] += 1
+        if video_id in pending_set:
+            bucket["remaining_videos"] += 1
+            units = (counts_by_video.get(video_id, 0) + PAGE_SIZE - 1) // PAGE_SIZE
+            bucket["estimated_units"] += units
+            total_units += units
+
+    effective_daily = max(1, units_per_day)
+    return {
+        "top_n_per_slice": top_n_per_slice,
+        "sample_videos": len(all_sampled),
+        "complete_videos": len(complete_ids),
+        "remaining_videos": len(pending_ordered),
+        "estimated_units": total_units,
+        "units_per_day": effective_daily,
+        "estimated_days": day_estimate(total_units, effective_daily),
+        "by_game": per_game,
+    }
+
+
+def coverage_stats(
+    session: Session,
+    study: str,
+    *,
+    min_comments: int = 30,
+    max_comments: int = 50_000,
+    top_n_per_slice: int = 10,
+) -> dict[str, Any]:
+    """Sample count and view-weighted coverage, globally and per game (F6)."""
+    _, all_sampled = sampled_videos(
+        session,
+        study,
+        min_comments=min_comments,
+        max_comments=max_comments,
+        top_n_per_slice=top_n_per_slice,
+    )
+    newest = (
+        select(VideoSnapshot.video_id, func.max(VideoSnapshot.collected_at).label("collected_at"))
+        .group_by(VideoSnapshot.video_id)
+        .subquery()
+    )
+    complete_ids = set(
+        session.scalars(
+            select(VideoCommentState.video_id).where(
+                VideoCommentState.complete.is_(True),
+                VideoCommentState.truncated.is_(False),
+                VideoCommentState.disabled.is_(False),
+            )
+        )
+    )
+    rows = session.execute(
+        select(GameVideo.game_id, VideoSnapshot.video_id, VideoSnapshot.view_count)
+        .join(newest, VideoSnapshot.video_id == newest.c.video_id)
+        .join(GameVideo, GameVideo.video_id == VideoSnapshot.video_id)
+        .where(
+            VideoSnapshot.collected_at == newest.c.collected_at,
+            GameVideo.study == study,
+            GameVideo.title_match.is_(True),
+            GameVideo.source != "cohort",
+        )
+        .distinct()
+    ).all()
+
+    views_by_video: dict[str, int] = {}
+    views_total_by_game: dict[str, int] = {}
+    views_complete_by_game: dict[str, int] = {}
+    seen_pair: set[tuple[str, str]] = set()
+    for game_id, video_id, views in rows:
+        value = int(views or 0)
+        views_by_video[video_id] = value
+        pair = (game_id, video_id)
+        if pair in seen_pair:
+            continue
+        seen_pair.add(pair)
+        views_total_by_game[game_id] = views_total_by_game.get(game_id, 0) + value
+        if video_id in complete_ids:
+            views_complete_by_game[game_id] = views_complete_by_game.get(game_id, 0) + value
+
+    views_total = sum(views_by_video.values())
+    views_complete = sum(v for vid, v in views_by_video.items() if vid in complete_ids)
+    per_game = {
+        game_id: {
+            "viewsTotal": total,
+            "viewsComplete": views_complete_by_game.get(game_id, 0),
+            "viewCoverage": (
+                round(views_complete_by_game.get(game_id, 0) / total, 4) if total > 0 else 0.0
+            ),
+        }
+        for game_id, total in views_total_by_game.items()
+    }
+    return {
+        "sampleVideos": len(all_sampled),
+        "sampleComplete": len(all_sampled & complete_ids),
+        "viewsTotal": views_total,
+        "viewsComplete": views_complete,
+        "viewCoverage": round(views_complete / views_total, 4) if views_total > 0 else 0.0,
+        "byGame": per_game,
+    }
 
 
 def enqueue(queue: TaskQueue, videos: list[tuple[str, str, int]]) -> int:
@@ -426,13 +749,25 @@ def run(
     limit: int | None = None,
     dry_run: bool = False,
     compact: bool = False,
+    top_n_per_slice: int | None = None,
 ) -> StageResult:
     queue = TaskQueue(session, study)
-    videos = eligible_videos(
-        session, study, min_comments, max_comments=max_threads_per_video
-    )
-    if games:
-        videos = [v for v in videos if v[0] in set(games)]
+    if top_n_per_slice is not None:
+        videos, all_sampled = sampled_videos(
+            session,
+            study,
+            min_comments=min_comments,
+            max_comments=max_threads_per_video,
+            top_n_per_slice=top_n_per_slice,
+            games=games,
+        )
+        reconcile_queue(queue, all_sampled, videos)
+    else:
+        videos = eligible_videos(
+            session, study, min_comments, max_comments=max_threads_per_video
+        )
+        if games:
+            videos = [v for v in videos if v[0] in set(games)]
     enqueue(queue, videos)
     session.commit()
 
