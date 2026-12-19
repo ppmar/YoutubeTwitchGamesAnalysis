@@ -34,6 +34,7 @@ from ytcollector.models import (
     Comment,
     GameMonth,
     GameVideo,
+    VideoCommentDay,
     VideoCommentState,
     VideoSnapshot,
 )
@@ -317,30 +318,52 @@ def _comment_counts(session: Session, study: str) -> dict[str, dict[str, int]]:
         .distinct()
         .subquery()
     )
+    counts: dict[str, dict[str, int]] = defaultdict(dict)
+
+    month_from_day = func.substr(VideoCommentDay.day, 1, 7)
+    rolled_rows = session.execute(
+        select(
+            VideoCommentDay.video_id,
+            month_from_day.label("month"),
+            func.sum(VideoCommentDay.n_comments),
+        )
+        .join(matched_videos, VideoCommentDay.video_id == matched_videos.c.video_id)
+        .group_by(VideoCommentDay.video_id, month_from_day)
+    ).all()
+    rolled_videos: set[str] = set()
+    for video_id, month, total in rolled_rows:
+        if month:
+            rolled_videos.add(video_id)
+            counts[video_id][str(month)] = int(total)
+
     dialect = session.get_bind().dialect.name
+    unrolled_filter = Comment.video_id.notin_(select(VideoCommentDay.video_id).distinct())
     if dialect == "postgresql":
         month_expr = func.to_char(func.timezone("UTC", Comment.comment_published_at), "YYYY-MM")
     elif dialect == "sqlite":
         month_expr = func.strftime("%Y-%m", Comment.comment_published_at)
     else:
         rows = session.execute(
-            select(Comment.video_id, Comment.comment_published_at).join(
-                matched_videos, Comment.video_id == matched_videos.c.video_id
-            )
+            select(Comment.video_id, Comment.comment_published_at)
+            .join(matched_videos, Comment.video_id == matched_videos.c.video_id)
+            .where(unrolled_filter)
         ).all()
         fallback: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
         for video_id, published in rows:
-            fallback[video_id][month_of(published)] += 1
-        return {k: dict(v) for k, v in fallback.items()}
+            if video_id not in rolled_videos:
+                fallback[video_id][month_of(published)] += 1
+        for video_id, months in fallback.items():
+            counts[video_id].update(months)
+        return dict(counts)
 
     rows = session.execute(
         select(Comment.video_id, month_expr.label("month"), func.count())
         .join(matched_videos, Comment.video_id == matched_videos.c.video_id)
+        .where(unrolled_filter)
         .group_by(Comment.video_id, month_expr)
     ).all()
-    counts: dict[str, dict[str, int]] = defaultdict(dict)
     for video_id, month, total in rows:
-        if month:
+        if month and video_id not in rolled_videos:
             counts[video_id][str(month)] = int(total)
     return dict(counts)
 

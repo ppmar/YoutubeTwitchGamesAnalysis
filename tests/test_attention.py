@@ -247,6 +247,33 @@ class TestBuild:
         assert len(queries) == 1
         assert "group by" in queries[0]
 
+    def test_attention_is_identical_before_and_after_compaction(self, game: object) -> None:
+        from ytcollector.stages import comments as comments_stage
+
+        add_video(game, "v1", "2020-01", 1000, {"2020-01": 40, "2020-02": 10})
+        add_video(game, "v2", "2020-01", 500, {"2020-01": 5}, complete=False)
+        game.commit()  # type: ignore[attr-defined]
+
+        attention.build(game, "s")  # type: ignore[arg-type]
+        before = {
+            (r.year, r.month): (
+                r.attention_raw, r.attention_index, r.share_method_a, r.n_comments_dated
+            )
+            for r in game.scalars(select(GameMonth))  # type: ignore[attr-defined]
+        }
+
+        compacted_videos, compacted_rows = comments_stage.compact_completed_videos(game)  # type: ignore[arg-type]
+        assert (compacted_videos, compacted_rows) == (1, 50)
+
+        attention.build(game, "s")  # type: ignore[arg-type]
+        after = {
+            (r.year, r.month): (
+                r.attention_raw, r.attention_index, r.share_method_a, r.n_comments_dated
+            )
+            for r in game.scalars(select(GameMonth))  # type: ignore[attr-defined]
+        }
+        assert before == after
+
 
 class TestCalibration:
     def test_without_snapshots_the_rate_stays_flat(self, game: object) -> None:

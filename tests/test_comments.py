@@ -455,7 +455,9 @@ class TestMemoryAndQueries:
         finally:
             event.remove(engine, "before_cursor_execute", record)
 
-        inserts = [s for s in statements if s.lstrip().upper().startswith("INSERT")]
+        inserts = [
+            s for s in statements if s.lstrip().upper().startswith("INSERT INTO COMMENTS ")
+        ]
         assert len(inserts) == 1, f"expected one bulk insert, got {len(inserts)}"
 
     @responses.activate
@@ -517,3 +519,63 @@ class TestSessionStaysUsable:
 
         assert result.processed == 3
         assert result.errors == 0
+
+
+class TestDailyRollupAndCompaction:
+    @responses.activate
+    def test_compact_on_complete_rolls_up_and_empties_raw_comments(
+        self, seeded: object, client: YouTubeClient
+    ) -> None:
+        from ytcollector.models import VideoCommentDay
+
+        add_video(seeded, "v1")
+        seeded.commit()  # type: ignore[attr-defined]
+        responses.add(responses.GET, f"{API_ROOT}/commentThreads", json=page([
+            thread("c1", "2020-01-05T10:00:00Z", likes=3, replies=1),
+            thread("c2", "2020-01-05T14:00:00Z", likes=2, replies=0),
+            thread("c3", "2020-02-02T09:00:00Z", likes=4, replies=2),
+        ]))
+
+        stage.run(seeded, client, "s", compact=True)  # type: ignore[arg-type]
+
+        assert seeded.scalar(select(func.count()).select_from(Comment)) == 0  # type: ignore[attr-defined]
+        days = list(seeded.scalars(select(VideoCommentDay).order_by(VideoCommentDay.day)))  # type: ignore[attr-defined]
+        assert [(d.day, d.n_comments, d.likes_sum, d.replies_sum) for d in days] == [
+            ("2020-01-05", 2, 5, 1),
+            ("2020-02-02", 1, 4, 2),
+        ]
+        assert stage.monthly_counts(seeded, "v1") == {"2020-01": 2, "2020-02": 1}  # type: ignore[arg-type]
+        state = seeded.get(VideoCommentState, "v1")  # type: ignore[attr-defined]
+        assert state.oldest_comment_at is not None
+        assert state.newest_comment_at is not None
+
+    def test_compact_completed_videos_skips_incomplete_and_cohort(
+        self, seeded: object
+    ) -> None:
+        for vid, source, complete, truncated in (
+            ("done", "search", True, False),
+            ("trunc", "search", False, True),
+            ("part", "search", False, False),
+            ("coh", "cohort", True, False),
+        ):
+            seeded.add(GameVideo(  # type: ignore[attr-defined]
+                study="s", game_id="apex", video_id=vid,
+                period_start="2020-01-01", source=source, title_match=True,
+            ))
+            seeded.add(Comment(  # type: ignore[attr-defined]
+                video_id=vid, comment_id_hash=f"h-{vid}",
+                comment_published_at=datetime(2020, 1, 10, tzinfo=UTC),
+            ))
+            seeded.add(VideoCommentState(  # type: ignore[attr-defined]
+                video_id=vid, complete=complete, truncated=truncated, disabled=False, n_stored=1,
+            ))
+        seeded.commit()  # type: ignore[attr-defined]
+
+        dry_videos, dry_rows = stage.compact_completed_videos(seeded, dry_run=True)  # type: ignore[arg-type]
+        assert (dry_videos, dry_rows) == (2, 2)
+        assert seeded.scalar(select(func.count()).select_from(Comment)) == 4  # type: ignore[attr-defined]
+
+        videos_done, rows_done = stage.compact_completed_videos(seeded)  # type: ignore[arg-type]
+        assert (videos_done, rows_done) == (2, 2)
+        remaining = set(seeded.scalars(select(Comment.video_id)))  # type: ignore[attr-defined]
+        assert remaining == {"part", "coh"}

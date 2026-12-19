@@ -21,11 +21,18 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import func, insert, select
+from sqlalchemy import delete, func, insert, select
 from sqlalchemy.orm import Session
 
 from ytcollector.client import ApiError, QuotaExceededError, YouTubeClient
-from ytcollector.models import Comment, GameVideo, Task, VideoCommentState, VideoSnapshot
+from ytcollector.models import (
+    Comment,
+    GameVideo,
+    Task,
+    VideoCommentDay,
+    VideoCommentState,
+    VideoSnapshot,
+)
 from ytcollector.quota import QuotaExhausted
 from ytcollector.stages.search import StageResult
 from ytcollector.stages.videos import _parse_time
@@ -187,6 +194,115 @@ def _insert_ignoring_duplicates(session: Session) -> Any:
     return insert(Comment)
 
 
+def _day_expr(session: Session) -> Any:
+    if session.get_bind().dialect.name == "postgresql":
+        return func.to_char(func.timezone("UTC", Comment.comment_published_at), "YYYY-MM-DD")
+    return func.strftime("%Y-%m-%d", Comment.comment_published_at)
+
+
+def rollup_video_days(session: Session, video_id: str, *, compact: bool = False) -> int:
+    """Aggregate one video's raw comments into ``video_comment_days``.
+
+    When ``compact`` is true, raw rows in ``comments`` are deleted only after
+    verifying the daily rollup total matches the raw row count.
+    """
+    day_col = _day_expr(session)
+    rows = session.execute(
+        select(
+            day_col.label("day"),
+            func.count(),
+            func.coalesce(func.sum(Comment.like_count), 0),
+            func.coalesce(func.sum(Comment.reply_count), 0),
+        )
+        .where(Comment.video_id == video_id)
+        .group_by(day_col)
+    ).all()
+    if not rows:
+        existing = session.scalar(
+            select(func.coalesce(func.sum(VideoCommentDay.n_comments), 0)).where(
+                VideoCommentDay.video_id == video_id
+            )
+        )
+        return int(existing or 0)
+
+    raw_count = sum(int(count) for _, count, _, _ in rows)
+    total_in_table = int(
+        session.scalar(
+            select(func.count()).select_from(Comment).where(Comment.video_id == video_id)
+        )
+        or 0
+    )
+    if raw_count != total_in_table:
+        raise RuntimeError(
+            f"comment rollup mismatch for {video_id}: {raw_count} grouped != {total_in_table} raw"
+        )
+
+    session.execute(delete(VideoCommentDay).where(VideoCommentDay.video_id == video_id))
+    session.execute(
+        insert(VideoCommentDay),
+        [
+            {
+                "video_id": video_id,
+                "day": str(day),
+                "n_comments": int(count),
+                "likes_sum": int(likes),
+                "replies_sum": int(replies),
+            }
+            for day, count, likes, replies in rows
+            if day is not None
+        ],
+    )
+    session.flush()
+
+    if compact:
+        session.execute(delete(Comment).where(Comment.video_id == video_id))
+        session.flush()
+    return raw_count
+
+
+def compact_completed_videos(session: Session, *, dry_run: bool = False) -> tuple[int, int]:
+    """Roll up and delete raw comment rows for finished, non-cohort videos."""
+    cohort_videos = (
+        select(GameVideo.video_id).where(GameVideo.source == "cohort").distinct()
+    )
+    video_ids = list(
+        session.scalars(
+            select(Comment.video_id)
+            .where(
+                Comment.video_id.in_(
+                    select(VideoCommentState.video_id).where(
+                        VideoCommentState.complete.is_(True)
+                        | VideoCommentState.truncated.is_(True)
+                    )
+                ),
+                Comment.video_id.notin_(cohort_videos),
+            )
+            .distinct()
+            .order_by(Comment.video_id)
+        )
+    )
+    if not video_ids:
+        return 0, 0
+    if dry_run:
+        row_count = int(
+            session.scalar(
+                select(func.count())
+                .select_from(Comment)
+                .where(Comment.video_id.in_(video_ids))
+            )
+            or 0
+        )
+        return len(video_ids), row_count
+
+    compacted_rows = 0
+    for index, video_id in enumerate(video_ids, start=1):
+        compacted_rows += rollup_video_days(session, video_id, compact=True)
+        if index % 25 == 0:
+            session.commit()
+    session.commit()
+    return len(video_ids), compacted_rows
+
+
 def mark_state(
     session: Session,
     video_id: str,
@@ -223,7 +339,18 @@ def mark_state(
         select(func.min(Comment.comment_published_at), func.max(Comment.comment_published_at))
         .where(Comment.video_id == video_id)
     ).one()
-    state.oldest_comment_at, state.newest_comment_at = bounds
+    oldest, newest = bounds
+    if oldest is None and newest is None:
+        day_oldest, day_newest = session.execute(
+            select(func.min(VideoCommentDay.day), func.max(VideoCommentDay.day)).where(
+                VideoCommentDay.video_id == video_id
+            )
+        ).one()
+        if day_oldest is not None:
+            oldest = datetime.fromisoformat(f"{day_oldest}T00:00:00+00:00")
+        if day_newest is not None:
+            newest = datetime.fromisoformat(f"{day_newest}T00:00:00+00:00")
+    state.oldest_comment_at, state.newest_comment_at = oldest, newest
     state.last_fetched_at = datetime.now(UTC)
     session.flush()
     return state
@@ -238,6 +365,7 @@ def collect_video(
     reserve: int = 1_000,
     start_page: int = 0,
     on_page: Callable[[str | None], None] | None = None,
+    compact: bool = False,
 ) -> tuple[int, str | None, str]:
     """Walk a video's comment pages.
 
@@ -249,6 +377,7 @@ def collect_video(
     remaining_pages = max(0, pages - start_page)
     if remaining_pages == 0:
         mark_state(session, video_id, truncated=True, stored=0)
+        rollup_video_days(session, video_id, compact=compact)
         return 0, page_token, "truncated"
 
     for _ in range(remaining_pages):
@@ -276,11 +405,13 @@ def collect_video(
         session.commit()
         if not page_token:
             mark_state(session, video_id, complete=True, stored=stored)
+            rollup_video_days(session, video_id, compact=compact)
             return stored, None, "complete"
 
     # The cap was reached, so the earliest comments are missing. The video can no
     # longer carry method A and is handed to the decay kernel instead.
     mark_state(session, video_id, truncated=True, stored=stored)
+    rollup_video_days(session, video_id, compact=compact)
     return stored, page_token, "truncated"
 
 
@@ -294,6 +425,7 @@ def run(
     reserve: int = 1_000,
     limit: int | None = None,
     dry_run: bool = False,
+    compact: bool = False,
 ) -> StageResult:
     queue = TaskQueue(session, study)
     videos = eligible_videos(
@@ -338,6 +470,7 @@ def run(
                 reserve=reserve,
                 start_page=start_page,
                 on_page=_on_page,
+                compact=compact,
             )
             result.items += stored
             result.processed += 1
@@ -374,10 +507,22 @@ def run(
 
 def monthly_counts(session: Session, video_id: str) -> dict[str, int]:
     """Comments per ``YYYY-MM`` for one video: the input to the attention score."""
+    day_rows = session.execute(
+        select(VideoCommentDay.day, VideoCommentDay.n_comments).where(
+            VideoCommentDay.video_id == video_id
+        )
+    ).all()
+    if day_rows:
+        counts: dict[str, int] = {}
+        for day, total in day_rows:
+            key = str(day)[:7]
+            counts[key] = counts.get(key, 0) + int(total)
+        return counts
+
     rows = session.scalars(
         select(Comment.comment_published_at).where(Comment.video_id == video_id)
     )
-    counts: dict[str, int] = {}
+    counts = {}
     for published in rows:
         if published.tzinfo is None:
             published = published.replace(tzinfo=UTC)

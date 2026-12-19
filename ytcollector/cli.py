@@ -260,6 +260,7 @@ def comments(
             reserve=int(settings.get("quota", {}).get("units_reserve", 1000)),
             limit=limit,
             dry_run=dry_run,
+            compact=bool(settings.get("comments", {}).get("compact_on_complete", True)),
         )
     finally:
         scope.__exit__(None, None, None)
@@ -268,6 +269,21 @@ def comments(
         f"comments: {result.processed} videos, {result.items} timestamps"
         + (" (unit reserve reached)" if result.stopped_on_quota else "")
     )
+
+
+@app.command("compact-comments")
+def compact_comments(dry_run: DryRun = False) -> None:
+    """Roll up finished videos into video_comment_days and drop raw comment rows."""
+    from ytcollector.db import session_scope
+    from ytcollector.stages import comments as comments_stage
+
+    _configure_logging()
+    with session_scope() as session:
+        videos_done, rows_done = comments_stage.compact_completed_videos(
+            session, dry_run=dry_run
+        )
+    mode = " [dry run]" if dry_run else ""
+    typer.echo(f"compact-comments{mode}: {videos_done} videos, {rows_done} rows")
 
 
 @app.command("channel-panel")

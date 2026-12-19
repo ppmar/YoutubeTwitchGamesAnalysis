@@ -40,6 +40,8 @@ refresh:
 comments:
   min_comments: 30
   max_threads_per_video: 50000
+  top_n_per_slice: 10
+  compact_on_complete: true
   page_size: 100
   order: time
   store_text: false

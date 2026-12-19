@@ -180,6 +180,7 @@ def run(
             ),
             reserve=int(settings.get("quota", {}).get("units_reserve", 1_000)),
             dry_run=dry_run,
+            compact=bool(settings.get("comments", {}).get("compact_on_complete", True)),
         ).items
 
     # Rebuild, which needs no network at all.
