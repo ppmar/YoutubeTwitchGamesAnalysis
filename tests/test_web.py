@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
+import subprocess
 from datetime import UTC, datetime
 
 import pytest
@@ -402,3 +404,36 @@ class TestCoverageAndLiveness:
         assert state["cohort"]["cohort"] == "calibration"
         assert state["cohort"]["configured"] is True
         assert state["cohort"]["total"] == 0
+
+
+class TestDashboard:
+    def test_collection_and_exports_are_readable_without_javascript(
+        self, client: TestClient
+    ) -> None:
+        head = client.get("/").text.split('<script id="state"')[0]
+        assert 'href="/export/twitch_game_shape.csv"' in head
+        assert "Cohorte de calibration (C1)" in head
+        assert head.count('data-quota="search"') == 2
+        assert head.count('data-quota="units"') == 2
+        assert head.count("data-units-left") == 2
+        assert "Minuit, heure du Pacifique" in head
+
+    def test_calendar_spacing_and_gaps(self) -> None:
+        node = shutil.which("node")
+        if node is None:
+            pytest.skip("Node.js is unavailable")
+        script = """
+            const assert = require("node:assert/strict");
+            const time = require(process.argv[1]);
+            assert.equal(time, globalThis.YtcTime);
+            const points = [["2020-01", 10], ["2020-07", 50]];
+            const scale = time.buildMonthlyScale("2019-12", "2020-08", 12, 400);
+            assert.equal(scale.months.length, 9);
+            assert.equal(scale.step, 50);
+            assert.equal(scale.x("2020-07") - scale.x("2020-01"), 6 * scale.step);
+            assert.deepEqual(time.splitSegments(points), [[points[0]], [points[1]]]);
+            const turn = [["2019-12", 0], ["2020-01", 1]];
+            assert.deepEqual(time.splitSegments(turn), [turn]);
+            assert.equal(time.buildMonthlyScale("2020-01", "2020-01", 10, 60).x("2020-01"), 40);
+        """
+        subprocess.run([node, "-e", script, str(web.HERE / "static" / "app.js")], check=True)

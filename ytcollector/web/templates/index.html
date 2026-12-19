@@ -1,25 +1,69 @@
 <!doctype html>
-<html lang="fr">
+<html lang="fr" data-theme="auto">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Collecteur Procom — {{ state.title }}</title>
 <meta name="description" content="État de la collecte YouTube et signal Twitch pour l'étude {{ state.title }}.">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;1,6..72,400&display=swap">
+<script>
+  try {
+    const theme = localStorage.getItem("procom-theme");
+    if (["light", "dark"].includes(theme)) document.documentElement.dataset.theme = theme;
+  } catch {}
+</script>
 <link rel="stylesheet" href="/static/app.css?v={{ assets }}">
 </head>
 <body>
-<a class="skip" href="#collecte">Aller au contenu</a>
-
+{% set q = state.quota %}
+{% set p = state.progress %}
+{% set c = state.counts %}
+{% set cohort = state.cohort %}
+{% set statuses = {"running": "en cours", "waiting_quota": "en attente du quota",
+                   "completed": "terminée", "stalled": "à l'arrêt",
+                   "scheduled": "en attente du prochain passage", "idle": "en veille"} %}
+{% macro percent(value) -%}
+  {{ '%.1f'|format(value * 100)|replace('.', ',') }} %
+{%- endmacro %}
+{% macro quotas() %}
+  {% for key, label, used, left, limit in [
+    ('search', 'Recherches', q.search_calls, q.search_remaining, q.searchPerDay),
+    ('units', 'Unités', q.units, q.units_remaining, q.unitsPerDay)] %}
+    <div class="quota" data-quota="{{ key }}">
+      <dt>{{ label }}</dt>
+      <dd><span title="Consommation du jour / plafond quotidien"><strong>{{ used | fr }}</strong> / {{ limit | fr }}</span>
+        <small><span data-{{ key }}-left>{{ left | fr }}</span> disponible{% if left != 1 %}s{% endif %}</small>
+        <progress aria-label="{{ label }} consommées aujourd’hui" max="{{ limit or 1 }}" value="{{ used }}"></progress>
+      </dd>
+    </div>
+  {% endfor %}
+{% endmacro %}
+<a class="skip" href="#contenu">Aller au contenu</a>
 <header class="strip">
-  <div class="strip-in">
-    <p class="mark">Procom<span>·</span>collecteur YouTube</p>
-    <p class="strip-state" data-state-label>{{ state.stateLabel }}</p>
+  <div class="mast">
+    <div class="identity">
+      <svg viewBox="0 0 36 36" width="36" height="36" aria-hidden="true">
+        <rect width="36" height="36" rx="7" fill="currentColor"/>
+        <path d="M8 27V19M15 27V8M22 27V13M29 27V21" stroke="var(--paper)" stroke-width="3"/>
+      </svg>
+      <div><strong>Collecteur Procom</strong><p>IMT Atlantique · PulluP Entertainment</p></div>
+    </div>
+    <span class="study">{{ state.title }}</span>
+    <div class="pills theme" role="group" aria-label="Thème" hidden>
+      <button data-style="auto">Auto</button><button data-style="light">Clair</button><button data-style="dark">Sombre</button>
+    </div>
   </div>
-  <!-- Without JavaScript the whole page is one scroll, as before; the script
-       reveals the tabs and then shows one panel at a time. -->
+  <div class="strip-in">
+    <div class="status">
+      <span class="badge" data-status="{{ state.collector.status }}">{{ statuses[state.collector.status] }}</span>
+      <span data-state-label class="hint">{{ state.stateLabel }}</span>
+    </div>
+    <dl class="compact">{{ quotas() }}</dl>
+    <span class="clock" title="Minuit, heure du Pacifique">Remise à zéro dans <b data-reset>{{ q.resetsInLabel }}</b></span>
+  </div>
+  <aside data-quota-warning role="alert" {% if not q.warnings %}hidden{% endif %}>
+    <b>Quota épuisé avant la limite prévue</b>
+    <div>{% for warning in q.warnings %}<p>{{ warning }}</p>{% endfor %}</div>
+  </aside>
   <nav class="tabs" data-tabs hidden aria-label="Sections">
     <div class="tabs-in" role="tablist">
       <button type="button" role="tab" id="t-collecte" aria-controls="p-collecte">Collecte</button>
@@ -33,55 +77,82 @@
   </nav>
 </header>
 
-<main>
+<main id="contenu" tabindex="-1">
   <div class="panel" id="p-collecte" role="tabpanel" aria-labelledby="t-collecte" tabindex="-1">
-    <section class="band" id="collecte" aria-labelledby="h-collecte">
-      <h1 id="h-collecte">La collecte avance au rythme du quota</h1>
-      <p class="lede">
-        YouTube n'accorde que <b data-per-day>{{ state.quota.searchPerDay | fr }}</b> appels de recherche par jour, remis à zéro
-        à minuit, heure du Pacifique. L'étude en demande <b data-total-slices>{{ state.progress.totalSlices | fr }} tranches</b>.
-        Chaque case ci-dessous vaut une journée de quota.
-      </p>
-
-      <div class="cal" data-calendar role="img" aria-label="Avancement de la collecte, une case par journée de quota"></div>
-
+    <section class="band" aria-labelledby="h-collecte">
+      <p class="eyebrow">Suivi quotidien · YouTube</p>
+      <h1 id="h-collecte">Avancement de la collecte</h1>
       <dl class="readout">
-        <div><dt>Tranches collectées</dt><dd data-done>{{ state.progress.done | fr }}<small> / {{ state.progress.totalSlices | fr }}</small></dd></div>
-        <div><dt>Jours restants</dt><dd data-days>{{ state.progress.daysRemaining | fr }}</dd></div>
-        <div><dt>Appels restants aujourd'hui</dt><dd data-search-left>{{ state.quota.search_remaining | fr }}</dd></div>
-        <div><dt>Unités restantes aujourd'hui</dt><dd data-units-left>{{ state.quota.units_remaining | fr }}<small> / {{ state.quota.unitsPerDay | fr }}</small></dd></div>
-        <div><dt>Remise à zéro dans</dt><dd data-reset>{{ state.quota.resetsInLabel }}<small> heure du Pacifique</small></dd></div>
+        <div><dt>Tranches collectées</dt><dd><strong>{{ p.done | fr }}</strong> / {{ p.totalSlices | fr }}
+          <small>{{ percent(p.done / (p.totalSlices or 1)) }} du programme</small>
+          <progress aria-label="Tranches collectées" max="{{ p.totalSlices or 1 }}" value="{{ p.done }}"></progress>
+        </dd></div>
+        <div><dt>Jours de quota restants</dt><dd><strong>{{ p.daysRemaining | fr }}</strong> / {{ p.daysTotal | fr }}
+          <small>À raison de {{ q.searchPerDay | fr }} recherches par jour</small></dd></div>
+        {{ quotas() }}
       </dl>
-      {% if state.quota.warnings %}
-      <p class="note" data-quota-warning>{% for warning in state.quota.warnings %}{{ warning }}{% if not loop.last %} · {% endif %}{% endfor %}</p>
-      {% endif %}
+      <div class="card calendar">
+        <div class="row">
+          <h3>Calendrier des quotas</h3>
+          <div class="legend"><span class="day done">Terminé</span><span class="day current">En cours</span><span class="day">À venir</span></div>
+        </div>
+        <div class="cal" data-calendar role="img" aria-label="Une case par jour de quota"></div>
+        <p class="hint">Chaque case représente une journée de recherches. Le remplissage suit les tranches collectées.</p>
+      </div>
     </section>
-
-    <section class="band" aria-labelledby="h-corpus">
-      <h2 id="h-corpus">Ce qui est en base</h2>
-      <table class="corpus">
-        <tbody>
-          <tr><th scope="row">Jeux suivis</th><td data-c-games>{{ state.counts.games | fr }}</td><td class="hint" data-c-games-note>sur {{ state.counts.gamesTotal | fr }} entrées de l'étude</td></tr>
-          <tr><th scope="row">Vidéos découvertes</th><td data-c-videos>{{ state.counts.videos | fr }}</td><td class="hint" data-c-matched>{% if state.counts.videos %}{{ state.counts.matched | fr }} citent le jeu dans leur titre, tags ou description{% else %}aucune recherche lancée{% endif %}</td></tr>
-          <tr><th scope="row">Chaînes</th><td data-c-channels>{{ state.counts.channels | fr }}</td><td class="hint">éditrices des vidéos trouvées</td></tr>
-          <tr><th scope="row">Commentaires datés</th><td data-c-comments>{{ state.counts.comments | fr }}</td><td class="hint">horodatage seul, ni auteur ni texte</td></tr>
-          <tr><th scope="row">Vidéos avec historique complet</th><td data-c-withc>{{ state.counts.videosWithComments | fr }}</td><td class="hint" data-c-coverage>sur {{ state.counts.sampleForComments | fr }} dans l'échantillon ({{ state.counts.eligibleForComments | fr }} éligibles) · couverture en vues : {{ '%.1f'|format((state.counts.viewCoverage or 0) * 100)|replace('.', ',') }} %</td></tr>
-        </tbody>
-      </table>
+    <div class="pair">
+      <section class="card" aria-labelledby="h-corpus">
+        <h2 id="h-corpus">Corpus de l’étude</h2>
+        <dl class="facts">
+          <div><dt>Jeux suivis</dt><dd>{{ c.games | fr }} sur {{ c.gamesTotal | fr }}</dd></div>
+          <div><dt>Vidéos découvertes</dt><dd>{{ c.videos | fr }}</dd></div>
+          <div><dt>Vidéos mentionnant le jeu</dt><dd>{{ c.matched | fr }}</dd></div>
+          <div><dt>Chaînes</dt><dd>{{ c.channels | fr }}</dd></div>
+          <div><dt>Commentaires datés</dt><dd>{{ c.comments | fr }}</dd></div>
+          <div><dt>Historiques complets</dt><dd>{{ c.videosWithComments | fr }}</dd></div>
+        </dl>
+      </section>
+      <section class="card" aria-labelledby="h-sample">
+        <h2 id="h-sample">Couverture des commentaires</h2>
+        <div class="row"><h3>Échantillon traité</h3><b>{{ c.sampleComplete | fr }} / {{ c.sampleForComments | fr }}</b></div>
+        <progress aria-label="Échantillon traité" value="{{ c.sampleComplete }}" max="{{ c.sampleForComments or 1 }}"></progress>
+        <p class="hint">Vidéos à l’historique complet dans l’échantillon, sur {{ c.eligibleForComments | fr }} vidéos éligibles.</p>
+        <div class="row"><h3>Couverture pondérée par les vues</h3><b>{{ percent(c.viewCoverage) }}</b></div>
+        <progress aria-label="Part des vues couvertes" value="{{ c.viewCoverage }}" max="1"></progress>
+        <p class="hint">{{ c.viewsComplete | fr }} vues couvertes sur {{ c.viewsTotal | fr }}.</p>
+        <p class="breakdown">Historiques partiels <b>{{ c.videosPartial | fr }}</b> · tronqués <b>{{ c.videosTruncated | fr }}</b> · commentaires désactivés <b>{{ c.videosDisabled | fr }}</b></p>
+      </section>
+    </div>
+    <section class="card cohort" data-cohort aria-labelledby="h-cohort">
+      <div class="row">
+        <h2 id="h-cohort">Cohorte de calibration (C1)</h2>
+        <span class="hint">Période d’inclusion · {{ cohort.enrollmentElapsedDays | fr }} / {{ cohort.enrollmentDays | fr }} jours</span>
+      </div>
+      {% if cohort.total %}
+      <dl class="readout">
+        <div><dt>Vidéos incluses</dt><dd><strong>{{ cohort.total | fr }}</strong><small>{{ cohort.tracking | fr }} en suivi · {{ cohort.done | fr }} suivis terminés · {{ cohort.lost | fr }} perdues de vue</small></dd></div>
+        <div><dt>Relevés</dt><dd><strong>{{ cohort.snapshotsTotal | fr }}</strong><small>{{ cohort.snapshotsPerVideo | string | replace('.', ',') }} par vidéo en moyenne</small></dd></div>
+        <div><dt>Commentaires à J+14</dt><dd><strong>{{ cohort.comments14dDone | fr }}</strong> / {{ cohort.total | fr }}</dd></div>
+        <div><dt>Collectes finales de commentaires</dt><dd><strong>{{ cohort.commentsFinalDone | fr }}</strong> / {{ cohort.total | fr }}</dd></div>
+      </dl>
+      <div class="scroll"><table>
+        <thead><tr><th>Jeu</th><th>Vidéos</th><th>En suivi</th><th>Suivis terminés</th><th>Perdues de vue</th></tr></thead>
+        <tbody>{% for game, group in cohort.byGame|dictsort %}
+          <tr><th scope="row">{{ state.games | selectattr('id', 'equalto', game) | map(attribute='name') | first | default(game) }}</th>
+            <td>{{ group.total | fr }}</td><td>{{ group.tracking | fr }}</td><td>{{ group.done | fr }}</td><td>{{ group.lost | fr }}</td></tr>
+        {% endfor %}</tbody>
+      </table></div>
+      {% else %}
+      <p class="hint">Aucune vidéo incluse pour le moment. Dès la première inclusion, vous pourrez suivre les relevés par jeu et les collectes de commentaires à J+14 et en fin de suivi.</p>
+      {% endif %}
     </section>
   </div>
 
   <div class="panel" id="p-twitch" role="tabpanel" aria-labelledby="t-twitch" tabindex="-1">
     <section class="band" aria-labelledby="h-twitch">
-      <h2 id="h-twitch">Le signal Twitch</h2>
-      <p class="note">
-        Heures regardées par mois, les quatre leaders détaillés et le reste du genre agrégé.
-        L'agrégat ne retient que les jeux actifs de l'étude : les quatre entrées dont le
-        battle royale n'est qu'un mode en sont exclues, Minecraft en tête. C'est la série
-        que le score d'attention viendra croiser. Un mois absent n'est pas un mois à zéro :
-        le jeu est passé sous le 200ᵉ rang.
-        <b>Cliquez une entrée de la légende</b> pour masquer sa courbe, l'échelle se recalcule.
-      </p>
+      <p class="eyebrow">Audience mensuelle · Top 200</p>
+      <h2 id="h-twitch">Heures regardées sur Twitch</h2>
+      <p class="note">Les quatre jeux les plus suivis sont présentés séparément. Le reste du genre regroupe les autres jeux actifs. Un mois hors du top 200 reste vide. Sélectionnez une série dans la légende pour la masquer ou la rétablir. L’échelle s’ajuste automatiquement.</p>
       <figure class="plot">
         <div class="legend legend-live" data-legend></div>
         <div class="canvas" data-chart-twitch></div>
@@ -89,14 +160,8 @@
     </section>
 
     <section class="band" aria-labelledby="h-chrono">
-      <h2 id="h-chrono">La chronologie du genre</h2>
-      <p class="note">
-        Chaque barre couvre les mois où le jeu figure au top 200 Twitch, du plus ancien
-        arrivé au plus récent. Le trait vertical marque son mois de pic. Les trous sont
-        des mois passés sous le 200ᵉ rang, pas des mois à zéro.
-        <b>En gris</b> : les jeux dont le battle royale n'est qu'un mode, gardés pour
-        référence mais exclus de tous les agrégats.
-      </p>
+      <h2 id="h-chrono">Chronologie des apparitions</h2>
+      <p class="note">Une barre couvre une période continue dans le top 200. Le trait vertical marque le pic d’audience. Les jeux en gris proposent le battle royale comme mode de jeu et restent hors des agrégats.</p>
       <div class="controls">
         <label class="switch">
           <input type="checkbox" data-chrono-modes checked> Montrer les jeux « mode seul »
@@ -112,84 +177,80 @@
     </section>
 
     <section class="band" aria-labelledby="h-shape">
-      <h2 id="h-shape">Monter vite, tomber vite ?</h2>
-      <p class="note">
-        Pour chaque jeu : le nombre de mois mis à atteindre son pic, contre le nombre de
-        mois tenus après. La diagonale sépare les jeux qui s'écroulent plus vite qu'ils
-        n'ont monté de ceux qui durent. La taille du point est le volume d'heures regardées.
-        <b>En gris</b> : les jeux dont le battle royale n'est qu'un mode, hors agrégats.
-      </p>
+      <h2 id="h-shape">Montée vers le pic et demi-vie durable</h2>
+      <p class="note">La demi-vie mesure le délai après le pic à partir duquel les heures regardées restent sous 50 % du maximum. Hors du top 200, le volume du 200ᵉ jeu sert de borne supérieure. Si les données ne permettent pas de dater le début de la montée ou la baisse durable, la durée indiquée est un minimum. La diagonale marque l’égalité des deux durées.</p>
       <figure class="plot">
-        <div class="canvas" data-chart-shape
-             aria-label="Mois jusqu'au pic contre mois après le pic, un point par jeu">—</div>
+        <div class="legend">
+          <span class="symbol">Durées observées</span><span class="symbol hollow">Au moins une durée censurée</span>
+          <span class="symbol muted">Mode seul, hors agrégats</span><span>Plus le point est grand, plus le total d’heures regardées est élevé.</span>
+        </div>
+        <div class="canvas" data-chart-shape></div>
       </figure>
     </section>
   </div>
 
   <div class="panel" id="p-youtube" role="tabpanel" aria-labelledby="t-youtube" tabindex="-1">
     <section class="band" aria-labelledby="h-compare">
-      <h2 id="h-compare">YouTube contre Twitch, jeu par jeu</h2>
-      <p class="note">
-        Les deux signaux superposés, chacun ramené sur 0–100 par jeu : une seule échelle, car
-        ce qui compte n'est pas l'amplitude mais <b>l'écart entre les deux pics</b>. YouTube en
-        avance signale une demande qui précède l'audience ; en retard, une audience qui
-        entraîne les créateurs.
-      </p>
-      <div data-compare-empty>
-        <p class="empty">
-          Il manque le côté YouTube. L'indice d'attention répartit les vues cumulées de chaque
-          vidéo sur les mois où ses commentaires ont été écrits : sans collecte, il n'existe pas.
-        </p>
-        <p class="note">
-          Retirez <code>YTC_DRY_RUN</code> du service de collecte, ou lancez <code>ytc daily</code>.
-          En attendant, le signal Twitch ci-dessus est complet.
-        </p>
+      <p class="eyebrow">Analyse croisée · Indices mensuels</p>
+      <h2 id="h-compare">Les pics d’attention sur YouTube et Twitch</h2>
+      <p class="note">Chaque série vaut 100 à son maximum. On compare les dates des pics sur la période commune, en partant de la première apparition du jeu dans le top 200 Twitch. <b>Un décalage observé ne prouve aucun lien de causalité</b>, quel qu’en soit le sens.</p>
+      {% set thresholds = state.reliabilityThresholds %}
+      {% set ids = state.attention | map(attribute='game_id') | unique | list %}
+      {% set reliable = state.reliability.values() | selectattr('status', 'equalto', 'fiable') | list | length %}
+      <dl class="readout">
+        <div><dt>Jeux avec données YouTube</dt><dd><strong>{{ ids | length | fr }}</strong></dd></div>
+        <div><dt>Comparaisons fiables</dt><dd><strong>{{ reliable | fr }}</strong></dd></div>
+        <div><dt>Comparaisons provisoires</dt><dd><strong>{{ (ids | length - reliable) | fr }}</strong></dd></div>
+        <div><dt>Couverture globale des vues</dt><dd><strong>{{ percent(c.viewCoverage) }}</strong></dd></div>
+      </dl>
+      <p class="hint">Pour être fiable, une comparaison doit atteindre trois seuils par jeu · méthode A au pic YouTube ≥ {{ percent(thresholds.min_share_a_at_peak) }}, vues couvertes ≥ {{ percent(thresholds.min_view_coverage) }}, tranches collectées ≥ {{ percent(thresholds.min_slices_done_ratio) }}.</p>
+      {% if not ids %}
+      <div class="empty" data-compare-empty>
+        <h3>En attente des premières séries YouTube</h3>
+        <p>Les commentaires datés servent à répartir les vues des vidéos dans le temps. Dès que les indices mensuels seront calculés, vous trouverez ici les courbes par jeu, la fiabilité des comparaisons et le profil des chaînes.</p>
       </div>
-      <div class="controls" data-compare-controls hidden>
-        <label class="field">
-          <span>Filtrer un jeu</span>
-          <input type="search" data-filter="compare" placeholder="fortnite, pubg…" autocomplete="off">
-        </label>
-        <span class="controls-note" data-filter-count="compare"></span>
+      {% endif %}
+      <div data-compare-controls hidden>
+        <div class="controls">
+          <label class="field"><span>Rechercher un jeu</span>
+            <input type="search" data-filter="compare" placeholder="Fortnite, PUBG…" autocomplete="off">
+          </label>
+          <div class="pills" role="group" aria-label="Fiabilité">
+            <button data-reliability="all" aria-pressed="true">Tous</button>
+            <button data-reliability="fiable" aria-pressed="false">Fiables</button>
+            <button data-reliability="provisoire" aria-pressed="false">Provisoires</button>
+          </div>
+          <label class="field"><span>Trier par</span>
+            <select data-compare-sort>
+              <option value="hours">Volume Twitch</option><option value="coverage">Couverture vues</option>
+              <option value="gap">Écart de pics</option><option value="name">Nom</option>
+            </select>
+          </label>
+          <span class="controls-note" role="status" data-filter-count="compare"></span>
+        </div>
+        <p class="hint">Le fond teinté délimite la fenêtre commune. La courbe YouTube s’estompe au-delà. Les barres indiquent la part mensuelle de la méthode A (historiques complets), de 0 à 100 %. Les interruptions signalent des mois sans observation.</p>
       </div>
-      <div class="compare" data-compare hidden></div>
+      <div class="compare" data-compare></div>
     </section>
-
-    <section class="band" aria-labelledby="h-who">
-      <h2 id="h-who">Qui publie, et sous quelle forme</h2>
-      <p class="note">
-        Concentration des vues entre les chaînes, mois par mois. Un indice de Herfindahl
-        élevé signifie qu'une poignée de chaînes capte presque tout ; une baisse signifie
-        que la tendance s'est élargie. C'est la matière de la question 2.
-      </p>
-      <div data-who-empty>
-        <p class="empty">
-          Rien à montrer tant que la collecte YouTube n'a pas produit d'agrégats mensuels.
-        </p>
-      </div>
+    <section class="band" aria-labelledby="h-who" {% if not ids %}hidden{% endif %}>
+      <h2 id="h-who">Qui publie, et sous quelle forme ?</h2>
+      <p class="note">Plus l’indice de Herfindahl-Hirschman (HHI) se rapproche de 1, plus les vues se concentrent sur quelques chaînes. La part des vues de la première chaîne et la proportion de Shorts se lisent sur la même échelle, où 1 correspond à 100 %.</p>
       <div class="controls" data-who-controls hidden>
-        <label class="field">
-          <span>Filtrer un jeu</span>
-          <input type="search" data-filter="who" placeholder="fortnite, pubg…" autocomplete="off">
+        <label class="field"><span>Rechercher un jeu</span>
+          <input type="search" data-filter="who" placeholder="Nom du jeu" autocomplete="off">
         </label>
-        <span class="controls-note" data-filter-count="who"></span>
+        <span class="controls-note" role="status" data-filter-count="who"></span>
       </div>
-      <div class="who-grid" data-who hidden></div>
+      <div class="compare" data-who></div>
     </section>
   </div>
 
   <div class="panel" id="p-franchises" role="tabpanel" aria-labelledby="t-franchises" tabindex="-1">
     <section class="band" aria-labelledby="h-franchise">
-      <h2 id="h-franchise">Les franchises</h2>
-      <p class="note">
-        PUBG et PUBG Mobile sont deux jeux distincts, chacun avec sa catégorie Twitch et
-        sa propre jointure — c'est ce qui permet de comparer des choses comparables. Mais
-        la franchise entière raconte aussi quelque chose. Ces courbes somment les membres,
-        des deux côtés, et ramènent chacune sur 0–100. Rien n'est compté deux fois dans le
-        genre : une franchise est une vue dérivée, jamais une entrée du catalogue.
-      </p>
+      <h2 id="h-franchise">Audience par franchise</h2>
+      <p class="note">Pour chaque mois, on additionne les heures regardées sur Twitch et, séparément, l’attention brute YouTube (<code>attention_raw</code>) des jeux de la franchise. On ramène ensuite chaque série de totaux sur une échelle de 0 à 100. Les franchises restent hors du total du genre.</p>
       <div data-franchise-empty>
-        <p class="empty">Aucune franchise n'a encore de données des deux côtés.</p>
+        <p class="empty">Aucune série disponible pour les franchises.</p>
       </div>
       <div class="compare" data-franchise hidden></div>
     </section>
@@ -200,7 +261,7 @@
       <h2 id="h-roster">Les jeux de l'étude</h2>
       <p class="note">
         <b data-roster-on>{{ state.counts.games | fr }}</b> actifs. Les autres n'ont le battle royale que comme mode et
-        restent désactivés. <i>Tranches</i> est le coût de collecte de chaque jeu.
+        restent désactivés. <i>Tranches</i> indique le nombre de tranches collectées sur le total prévu.
         <b>Cliquez un en-tête</b> pour trier.
       </p>
       <div class="controls">
@@ -208,7 +269,7 @@
           <span>Filtrer</span>
           <input type="search" data-filter="roster" placeholder="nom du jeu" autocomplete="off">
         </label>
-        <span class="controls-note" data-filter-count="roster"></span>
+        <span class="controls-note" role="status" data-filter-count="roster"></span>
       </div>
       <div class="scroll">
         <table class="roster">
@@ -220,8 +281,10 @@
               <th scope="col" data-sort="first">Période</th>
               <th scope="col" data-sort="peak">Pic</th>
               <th scope="col" class="num" data-sort="rank">Rang</th>
-              <th scope="col" class="num" data-sort="hours">Heures</th>
+              <th scope="col" class="num" aria-sort="descending" data-sort="hours">Heures</th>
               <th scope="col" class="num" data-sort="slices">Tranches</th>
+              <th scope="col" class="num" data-sort="viewCoverage">Couverture vues</th>
+              <th scope="col" data-sort="reliabilityStatus">Fiabilité</th>
             </tr>
           </thead>
           <tbody data-roster></tbody>
@@ -300,26 +363,20 @@
 
   <div class="panel" id="p-donnees" role="tabpanel" aria-labelledby="t-donnees" tabindex="-1">
     <section class="band" aria-labelledby="h-export">
-      <h2 id="h-export">Emporter les données</h2>
-      <p class="note">
-        Quatre tables en CSV, construites à la demande depuis la base de collecte.
-        <code>joined</code> est celle de l'analyse : Twitch et YouTube côte à côte sur
-        <code>(game_id, year, month)</code>.
-      </p>
-      <ul class="downloads">
-        <li><a href="/export/joined.csv" download>joined.csv</a>
-            <span>Twitch et YouTube joints — la table d'analyse</span></li>
-        <li><a href="/export/yt_game_month.csv" download>yt_game_month.csv</a>
-            <span>score d'attention et agrégats YouTube mensuels</span></li>
-        <li><a href="/export/twitch_game_month.csv" download>twitch_game_month.csv</a>
-            <span>heures regardées par jeu et par mois, <code>valid_from</code> appliqué</span></li>
-        <li><a href="/export/games.csv" download>games.csv</a>
-            <span>les 43 entrées de l'étude et leurs agrégats</span></li>
-      </ul>
-      <p class="note hint">
-        Rien de dérivé des données client n'est exporté ici : les sorties de
-        <code>ytc genres</code> restent dans <code>data/processed/genres/</code>.
-      </p>
+      <h2 id="h-export">Télécharger les données</h2>
+      <p class="note">Ces cinq tables CSV sont générées à la demande. La table d’analyse rapproche Twitch et YouTube par jeu, année et mois. Les données confidentielles de la matrice restent en local.</p>
+      <div class="downloads">
+        {% for file, title, description in [
+          ('joined.csv', 'Table d’analyse', 'Audience Twitch et attention YouTube, mois par mois et jeu par jeu.'),
+          ('yt_game_month.csv', 'Attention YouTube', 'Indices mensuels, méthodes d’estimation et activité des chaînes.'),
+          ('twitch_game_month.csv', 'Audience Twitch', 'Heures regardées par jeu et par mois, après application des dates de validité.'),
+          ('twitch_game_shape.csv', 'Cycles Twitch', 'Montée, demi-vie durable, présence après le pic et indicateurs de censure.'),
+          ('games.csv', 'Répertoire des jeux', 'Rôle, période d’observation et agrégats Twitch de chaque jeu.') ] %}
+        <a class="card" href="/export/{{ file }}" download>
+          <h3>{{ title }}</h3><p>{{ description }}</p><strong>{{ file }} <span aria-hidden="true">↓</span></strong>
+        </a>
+        {% endfor %}
+      </div>
     </section>
   </div>
 </main>
@@ -330,7 +387,7 @@
     Données relues le <span data-generated>{{ state.generatedLabel }}</span>.
   </p>
   <p class="hint">
-    Le dataset Twitch s'arrête en septembre 2024 et ne retient que le top 200 mensuel.
+    Twitch · Top 200 mensuel {% if state.twitchWindow.last %}jusqu’en {{ state.twitchWindow.last }}{% endif %}.
   </p>
 </footer>
 

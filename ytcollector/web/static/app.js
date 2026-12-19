@@ -1,13 +1,51 @@
-/* Collecteur Procom — the page draws itself from one JSON blob, no chart library. */
+/* Collecteur Procom — monthly scales use calendar distance, even across gaps. */
 (function () {
   "use strict";
+
+  function monthIndex(ym) {
+    const [year, month] = ym.split("-").map(Number);
+    return 12 * year + month - 1;
+  }
+
+  function monthRange(start, end) {
+    const months = [];
+    const last = monthIndex(end);
+    for (let i = monthIndex(start); i <= last; i++) {
+      months.push(Math.floor(i / 12) + "-" + String(i % 12 + 1).padStart(2, "0"));
+    }
+    return months;
+  }
+
+  function splitSegments(points) {
+    const segments = [];
+    let previous;
+    for (const point of points) {
+      const index = monthIndex(point[0]);
+      if (previous === undefined || index - previous > 1) segments.push([]);
+      segments[segments.length - 1].push(point);
+      previous = index;
+    }
+    return segments;
+  }
+
+  function buildMonthlyScale(start, end, left, width) {
+    const months = monthRange(start, end);
+    const first = monthIndex(start);
+    const step = months.length > 1 ? width / (months.length - 1) : 0;
+    const x = ym => left + (step ? (monthIndex(ym) - first) * step : width / 2);
+    return {months, step, x};
+  }
+
+  const YtcTime = {monthIndex, monthRange, splitSegments, buildMonthlyScale};
+  globalThis.YtcTime = YtcTime;
+  if (typeof module !== "undefined" && module.exports) module.exports = YtcTime;
+  if (typeof document === "undefined") return;
 
   var state = JSON.parse(document.getElementById("state").textContent);
 
   var NB = " "; // narrow no-break space, the French thousands separator
   var LEADERS = ["fortnite", "call-of-duty-warzone", "apex-legends", "pubg"];
-  // Four validated hues for the leaders; the genre aggregate is the neutral,
-  // drawn dashed so it never has to be told apart by colour alone.
+  // Keep the aggregate distinguishable without relying on colour alone.
   var SERIES_INK = ["--s1", "--s2", "--s3", "--s4", "--s-other"];
   var SERIES_DASH = [null, null, null, null, "5 4"];
   var ROLES = {leader: "leader", precursor: "précurseur", follower: "suiveur", mode: "mode"};
@@ -38,913 +76,572 @@
     return e;
   }
 
-  /* ---- chart registry --------------------------------------------------- */
+  const games = new Map(state.games.map(game => [game.id, game]));
+  const series = new Map(state.series.map(item => [item.game_id, item]));
+  const attention = new Map();
+  for (const row of state.attention) {
+    if (!attention.has(row.game_id)) attention.set(row.game_id, new Map());
+    const ym = row.year + "-" + String(row.month).padStart(2, "0");
+    attention.get(row.game_id).set(ym, row);
+  }
 
-  /* A chart measures its box to size itself, and a box inside a hidden tab
-     measures zero. So drawing is deferred: every chart registers its draw
-     function, and it runs when the box has a width — on load, on resize, and
-     each time its tab is shown. */
-  var charts = [];
+  function percent(value) {
+    return value == null ? "n. d." : (value * 100).toLocaleString("fr-FR", {maximumFractionDigits: 1}) + " %";
+  }
 
+  function initTheme() {
+    const root = document.documentElement;
+    const buttons = document.querySelectorAll("[data-style]");
+    function select(theme) {
+      root.dataset.theme = theme;
+      buttons.forEach(b => b.setAttribute("aria-pressed", String(theme === b.dataset.style)));
+    }
+    buttons.forEach(button => button.addEventListener("click", () => {
+      select(button.dataset.style);
+      try { localStorage.setItem("procom-theme", root.dataset.theme); } catch {}
+    }));
+    select(root.dataset.theme);
+    $(".theme").hidden = false;
+  }
+
+  function renderCollection() {
+    const {quota, progress} = state;
+    const warning = $("[data-quota-warning]");
+    warning.hidden = !quota.warnings.length;
+    warning.querySelector("div").replaceChildren(...quota.warnings.map(msg => el("p", null, msg)));
+
+    const calendar = $("[data-calendar]");
+    const perDay = progress.perDay;
+    const days = progress.daysTotal;
+    for (let i = 0; i < days; i++) {
+      const capacity = Math.min(perDay, progress.totalSlices - i * perDay);
+      const done = Math.max(0, Math.min(capacity, progress.done - i * perDay));
+      const cell = el("span", "cal-day", i + 1);
+      cell.classList.add(done === capacity ? "done" : done ? "current" : "future");
+      cell.style.setProperty("--fraction", (100 * done / capacity) + "%");
+      cell.title = "Jour " + (i + 1) + " · " + done + " / " + capacity + " tranches";
+      calendar.append(cell);
+    }
+    calendar.setAttribute("aria-label", days + " jours de quota, " + n(progress.done)
+      + " tranches collectées sur " + n(progress.totalSlices));
+
+    const reset = Date.parse(quota.resetsAt);
+    function tick() {
+      const minutes = Math.max(0, Math.floor((reset - Date.now()) / 60000));
+      const time = Math.floor(minutes / 60) + " h " + String(minutes % 60).padStart(2, "0");
+      $("[data-reset]").textContent = time;
+      if (state.collector.status === "waiting_quota") {
+        $("[data-state-label]").textContent = state.stateLabel.replace(quota.resetsInLabel, time);
+      }
+    }
+    tick();
+    setInterval(tick, 30000);
+  }
+
+  // Draw only visible charts. A tab or filter may reveal a previously hidden card.
+  const charts = new Map();
   function register(box, draw) {
-    var entry = {box: box, draw: draw, drawn: false};
-    charts.push(entry);
-    paint(entry);
-    return entry;
+    charts.set(box, draw);
   }
 
-  function paint(entry) {
-    if (!entry.box.clientWidth) return;
-    entry.draw();
-    entry.drawn = true;
+  function repaintAll() {
+    for (const [box, draw] of charts) {
+      if (box.clientWidth && box.dataset.width !== String(box.clientWidth)) {
+        box.dataset.width = box.clientWidth;
+        draw();
+      }
+    }
   }
 
-  function repaintAll() { charts.forEach(paint); }
-
-  var resizePending;
-  window.addEventListener("resize", function () {
-    clearTimeout(resizePending);
-    resizePending = setTimeout(repaintAll, 150);
+  let resizing;
+  window.addEventListener("resize", () => {
+    clearTimeout(resizing);
+    resizing = setTimeout(repaintAll, 120);
   });
 
-  /* ---- status strip ---------------------------------------------------- */
+  const tooltip = el("div", "tip floating");
+  tooltip.hidden = true;
+  document.body.append(tooltip);
+  let activeCursor;
+  function dismiss() {
+    tooltip.hidden = true;
+    if (activeCursor) activeCursor.replaceChildren();
+  }
+  window.addEventListener("scroll", dismiss, true);
+  window.addEventListener("resize", dismiss);
+  document.addEventListener("keydown", e => { if (e.key === "Escape") dismiss(); });
 
-  function renderStrip() {
-    var q = state.quota, p = state.progress, col = state.collector || {};
-    var node = $("[data-state-label]");
-    node.replaceChildren();
-    if (col.stalled) {
-      var age = col.hoursSinceActivity !== null && col.hoursSinceActivity !== undefined
-        ? " · aucune activité depuis " + Math.floor(col.hoursSinceActivity) + " h"
-        : " · aucune activité récente";
-      node.append(document.createTextNode("collecte à l'arrêt" + age));
+  function showTip(x, y, heading, rows, cursor) {
+    if (activeCursor && activeCursor !== cursor) activeCursor.replaceChildren();
+    activeCursor = cursor;
+    tooltip.replaceChildren(el("div", "tip-h", heading), ...rows.map(([label, value, color]) => {
+      const row = rowOf(label, value);
+      if (color) {
+        const swatch = el("i");
+        swatch.style.background = color;
+        row.prepend(swatch);
+      }
+      return row;
+    }));
+    tooltip.hidden = false;
+    const width = tooltip.offsetWidth, height = tooltip.offsetHeight;
+    const right = document.documentElement.clientWidth - width - 8;
+    const left = x + 16 <= right ? x + 16 : Math.min(x - width - 16, right);
+    tooltip.style.left = Math.max(8, left) + "px";
+    tooltip.style.top = Math.max(8, Math.min(innerHeight - height - 8, y - height / 2)) + "px";
+  }
+
+  function canvas(width, height, label) {
+    const drawing = svg("svg", {viewBox: "0 0 " + width + " " + height, role: "img", "aria-label": label});
+    drawing.addEventListener("pointerleave", dismiss);
+    drawing.addEventListener("pointercancel", dismiss);
+    drawing.addEventListener("focusout", dismiss);
+    return drawing;
+  }
+
+  function label(x, y, text, anchor = "middle") {
+    const item = svg("text", {x, y, "text-anchor": anchor});
+    item.textContent = text;
+    return item;
+  }
+
+  function niceStep(max) {
+    const unit = 10 ** Math.floor(Math.log10(max / 5));
+    return [1, 2, 5, 10].find(k => k * unit >= max / 5) * unit;
+  }
+
+  function dates(parent, scale, y, width) {
+    const {months, x} = scale;
+    // The end labels face inward, so leave extra room for them after
+    // rounding the tick positions to actual months on short series.
+    let intervals = Math.min(months.length - 1, Math.max(1, Math.floor(width / 95)));
+    while (intervals > 1 && Math.floor((months.length - 1) / intervals) * scale.step < 100) {
+      intervals--;
+    }
+    for (let i = 0; i <= intervals; i++) {
+      const ym = months[Math.round(i * (months.length - 1) / (intervals || 1))];
+      const anchor = !intervals ? "middle" : !i ? "start" : i === intervals ? "end" : "middle";
+      parent.append(label(x(ym), y, monthLabel(ym), anchor));
+    }
+  }
+
+  function legendItem(item, interactive = false) {
+    const key = el(interactive ? "button" : "span", null, item.name);
+    const swatch = el("i");
+    swatch.style.borderTop = "2px " + (item.dash ? "dashed " : "solid ") + item.color;
+    key.prepend(swatch);
+    return key;
+  }
+
+  function trace(drawing, item, x, y, windowRange) {
+    const draw = (segment, opacity) => {
+      if (!segment.length) return;
+      if (segment.length === 1) {
+        const [month, value] = segment[0];
+        drawing.append(svg("circle", {cx: x(month), cy: y(value), r: 3, fill: item.color, opacity}));
+        return;
+      }
+      const d = segment.map(([m, v]) => x(m) + "," + y(v)).join(" L");
+      drawing.append(svg("path", {
+        d: "M" + d, fill: "none", stroke: item.color, opacity, "stroke-width": 2.2,
+        "stroke-dasharray": item.dash, "stroke-linecap": "round", "stroke-linejoin": "round"
+      }));
+    };
+    for (const segment of YtcTime.splitSegments(item.points)) {
+      // Keep the boundary point in both paths, only within a contiguous segment.
+      if (windowRange && item.youtube && segment.at(-1)[0] > windowRange.end) {
+        draw(segment.filter(([m]) => m <= windowRange.end), 1);
+        draw(segment.filter(([m]) => m >= windowRange.end), 0.35);
+      } else draw(segment, 1);
+    }
+    if (item.peak && item.values.has(item.peak)) {
+      drawing.append(svg("circle", {cx: x(item.peak), cy: y(item.values.get(item.peak)), r: 4.5,
+        fill: item.color, stroke: ink("--paper"), "stroke-width": 1.5}));
+    }
+  }
+
+  function monthlyChart(box, items, options) {
+    const {title, commonWindow, bars, extra, top = 100, interactive = false} = options;
+    const datesInData = items.flatMap(item => item.points.map(p => p[0]));
+    if (options.rows) datesInData.push(...options.rows.keys());
+    if (commonWindow) datesInData.push(commonWindow.start, commonWindow.end);
+    datesInData.sort();
+    if (!datesInData.length) {
+      box.append(el("p", "hint", "Aucune observation pour cette période."));
       return;
     }
-    var working = p.done > 0;
-    node.append(
-      document.createTextNode(working ? "collecte en cours · " : "en veille · "),
-      el("b", null, n(q.search_remaining)),
-      document.createTextNode(" appels restants sur " + n(q.searchPerDay) + " aujourd'hui")
-    );
-  }
+    const legend = options.legend || el("div", "legend");
+    if (!options.legend) box.before(legend);
+    const visible = new Set(items);
+    items.forEach(item => {
+      item.values = new Map(item.points);
+      const key = legendItem(item, interactive);
+      if (interactive) {
+        key.setAttribute("aria-pressed", "true");
+        key.addEventListener("click", () => {
+          if (visible.has(item) && visible.size === 1) return;
+          if (!visible.delete(item)) visible.add(item);
+          key.setAttribute("aria-pressed", String(visible.has(item)));
+          dismiss();
+          draw();
+        });
+      }
+      legend.append(key);
+    });
+    if (bars) legend.append(el("span", "bars-key", "Méthode A"));
 
-  /* ---- the collection calendar ----------------------------------------- */
+    function draw() {
+      const shown = items.filter(item => visible.has(item));
+      const width = Math.max(240, box.clientWidth);
+      const left = interactive ? 55 : 36, right = width - 12;
+      const bottom = interactive ? (width > 600 ? 324 : 232) : 158;
+      const baseline = bottom + (bars ? 36 : 0);
+      const height = baseline + 26;
+      const scale = YtcTime.buildMonthlyScale(datesInData[0], datesInData.at(-1), left, right - left);
+      const {months, step, x} = scale;
+      const max = interactive ? Math.max(1, ...shown.flatMap(i => i.points.map(p => p[1]))) : top;
+      const tick = interactive ? niceStep(max) : top / (top === 1 ? 2 : 4);
+      const limit = Math.ceil(max / tick) * tick;
+      const y = value => bottom - value / limit * (bottom - 15);
+      const drawing = canvas(width, height, title + ". Utilisez les flèches pour parcourir les mois.");
+      drawing.setAttribute("tabindex", "0");
+      if (commonWindow) {
+        const start = x(commonWindow.start), end = x(commonWindow.end);
+        drawing.append(svg("rect", {x: start, y: 14, width: Math.max(2, end - start),
+          height: bottom - 14, class: "window"}));
+      }
+      for (let v = 0; v <= limit; v += tick) {
+        drawing.append(svg("line", {x1: left, x2: right, y1: y(v), y2: y(v), class: "gridline"}),
+          label(left - 8, y(v) + 4, interactive ? hours(v) : n(v), "end"));
+      }
+      dates(drawing, scale, height - 6, right - left);
+      shown.forEach(item => trace(drawing, item, x, y, commonWindow));
+      if (bars) {
+        const w = Math.min(14, (step || 18) * 0.78);
+        drawing.append(label(left - 8, baseline - 8, "A", "end"),
+          svg("line", {x1: left, x2: right, y1: baseline, y2: baseline, class: "gridline"}));
+        for (const [month, row] of bars) {
+          if (row.share_a == null) continue;
+          const h = 24 * row.share_a;
+          drawing.append(svg("rect", {x: x(month) - w / 2, y: baseline - h,
+            width: w, height: h, class: "share"}));
+        }
+      }
 
-  function renderCalendar() {
-    var p = state.progress;
-    var perDay = p.perDay || 95;
-    var days = Math.max(1, p.daysTotal || Math.ceil(p.totalSlices / perDay));
-    var box = $("[data-calendar]");
-    box.replaceChildren();
-
-    var spent = p.done;
-    for (var i = 0; i < days; i++) {
-      var inDay = Math.max(0, Math.min(perDay, spent - i * perDay));
-      var ratio = inDay / perDay;
-      var cell = el("div", "cal-day");
-      cell.dataset.full = ratio >= 1 ? "yes" : "no";
-      cell.dataset.today = (ratio > 0 && ratio < 1) ? "yes" : "no";
-      cell.title = "Jour " + (i + 1) + " · " + n(Math.round(inDay)) + " / " + n(perDay) + " appels";
-      var fill = el("div", "cal-fill");
-      fill.style.height = (ratio * 100).toFixed(1) + "%";
-      cell.append(fill, el("span", "cal-n", String(i + 1)));
-      box.append(cell);
-    }
-    box.setAttribute("aria-label",
-      days + " journées de quota, " + n(p.done) + " tranches collectées sur " + n(p.totalSlices));
-  }
-
-  function renderReadout() {
-    var p = state.progress, q = state.quota, c = state.counts;
-    $("[data-per-day]").textContent = n(q.searchPerDay);
-    $("[data-total-slices]").textContent = n(p.totalSlices) + " tranches";
-
-    var done = $("[data-done]");
-    done.replaceChildren(document.createTextNode(n(p.done)),
-      el("small", null, " / " + n(p.totalSlices)));
-
-    $("[data-days]").textContent = n(p.daysRemaining);
-    $("[data-search-left]").textContent = n(q.search_remaining);
-    var unitsLeft = $("[data-units-left]");
-    if (unitsLeft) {
-      unitsLeft.replaceChildren(document.createTextNode(n(q.units_remaining)),
-        el("small", null, " / " + n(q.unitsPerDay)));
-    }
-
-    $("[data-c-games]").textContent = n(c.games);
-    $("[data-c-games-note]").textContent = "sur " + n(c.gamesTotal) + " entrées de l'étude";
-    $("[data-c-videos]").textContent = n(c.videos);
-    $("[data-c-matched]").textContent = c.videos
-      ? n(c.matched) + " citent le jeu dans leur titre, tags ou description"
-      : "aucune recherche lancée";
-    $("[data-c-channels]").textContent = n(c.channels);
-    $("[data-c-comments]").textContent = n(c.comments);
-    $("[data-c-withc]").textContent = n(c.videosWithComments);
-    var viewPct = ((c.viewCoverage || 0) * 100).toFixed(1).replace(".", ",");
-    $("[data-c-coverage]").textContent = c.eligibleForComments
-      ? "sur " + n(c.sampleForComments || 0) + " dans l'échantillon ("
-        + n(c.eligibleForComments) + " éligibles) · couverture en vues : "
-        + viewPct + " %"
-      : "aucune vidéo éligible pour l'instant";
-    $("[data-roster-on]").textContent = n(c.games);
-  }
-
-  function tickReset() {
-    var node = $("[data-reset]");
-    var target = new Date(state.quota.resetsAt).getTime();
-    function paint() {
-      var left = Math.max(0, target - Date.now());
-      var h = Math.floor(left / 3.6e6), m = Math.floor((left % 3.6e6) / 6e4);
-      node.replaceChildren(document.createTextNode(h + " h " + String(m).padStart(2, "0")),
-        el("small", null, " heure du Pacifique"));
-    }
-    paint();
-    setInterval(paint, 30000);
-  }
-
-  /* ---- Twitch chart ---------------------------------------------------- */
-
-  function twitchSeries() {
-    var byMonth = {}, index = {};
-    LEADERS.forEach(function (id) { index[id] = {name: id, points: {}}; });
-
-    state.series.forEach(function (s) {
-      if (LEADERS.indexOf(s.game_id) < 0) return;
-      index[s.game_id].name = s.name;
-      s.points.forEach(function (pt) {
-        index[s.game_id].points[pt[0]] = pt[1];
-        byMonth[pt[0]] = true;
+      const cursor = svg("g", {"pointer-events": "none"});
+      drawing.append(cursor);
+      let index = 0;
+      function inspect(i, event) {
+        index = Math.max(0, Math.min(i, months.length - 1));
+        const month = months[index], cx = x(month);
+        cursor.replaceChildren(svg("line", {x1: cx, x2: cx, y1: 10, y2: baseline, class: "cursor"}));
+        const rows = shown.map(item => {
+          const value = item.values.get(month);
+          if (value != null) cursor.append(svg("circle", {cx, cy: y(value), r: 4,
+            fill: item.color, stroke: ink("--paper"), "stroke-width": 1.5}));
+          return [item.name, value == null ? "n. d." : (item.format || n)(value), item.color];
+        });
+        if (extra) rows.push(...extra(month));
+        const rect = drawing.getBoundingClientRect();
+        showTip(rect.left + cx * rect.width / width, event?.clientY ?? rect.top + rect.height / 2,
+          monthLabel(month), rows, cursor);
+      }
+      drawing.addEventListener("pointermove", event => {
+        const rect = drawing.getBoundingClientRect();
+        const mouse = (event.clientX - rect.left) * width / rect.width;
+        inspect(step ? Math.round((mouse - left) / step) : 0, event);
       });
-    });
-
-    // The aggregate comes from the server, which owns the definition of what
-    // belongs to the genre (SPEC_FIXES F2).
-    var rest = state.restOfGenre || {name: "Reste du genre", points: []};
-    rest.points.forEach(function (pt) { byMonth[pt[0]] = true; });
-
-    var months = Object.keys(byMonth).sort();
-    var out = LEADERS.map(function (id) {
-      var p = index[id].points;
-      return {
-        id: id,
-        name: index[id].name,
-        points: months.filter(function (m) { return p[m] !== undefined; })
-                      .map(function (m) { return {month: m, value: p[m]}; }),
-      };
-    });
-    out.push({
-      id: "__other__",
-      name: rest.name,
-      points: rest.points.map(function (pt) { return {month: pt[0], value: pt[1]}; }),
-    });
-    return {series: out, months: months};
+      drawing.addEventListener("focus", () => inspect(index));
+      drawing.addEventListener("keydown", event => {
+        const keys = {ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: months.length - 1};
+        if (Object.hasOwn(keys, event.key)) {
+          event.preventDefault();
+          inspect(keys[event.key]);
+        }
+      });
+      box.replaceChildren(drawing);
+    }
+    register(box, draw);
   }
 
   function renderTwitch() {
-    var box = $("[data-chart-twitch]");
-    var data = twitchSeries();
-    if (!data.months.length) { box.replaceChildren(el("p", "note", "Pas de série Twitch chargée.")); return; }
-
-    // Which series are switched off, by game id. The scale follows what is left,
-    // which is the point of switching one off: Fortnite dwarfs the rest.
-    var off = {};
-
-    var legend = $("[data-legend]");
-    legend.replaceChildren.apply(legend, data.series.map(function (s, i) {
-      var colour = ink(SERIES_INK[i % SERIES_INK.length]);
-      var sw = el("i");
-      if (SERIES_DASH[i % SERIES_DASH.length]) {
-        sw.style.background = "none";
-        sw.style.borderTop = "2px dashed " + colour;
-      } else {
-        sw.style.background = colour;
-      }
-      var button = el("button");
-      button.type = "button";
-      button.setAttribute("aria-pressed", "true");
-      button.title = "Masquer ou remontrer " + s.name;
-      button.append(sw, el("span", null, s.name));
-      button.addEventListener("click", function () {
-        var left = data.series.filter(function (x) { return !off[x.id]; });
-        if (!off[s.id] && left.length < 2) return;  // never leave an empty chart
-        off[s.id] = !off[s.id];
-        button.setAttribute("aria-pressed", off[s.id] ? "false" : "true");
-        draw();
-      });
-      return button;
-    }));
-
-    var tip = el("div", "tip");
-    box.replaceChildren(tip);
-
-    function draw() {
-      var old = box.querySelector("svg");
-      if (old) old.remove();
-
-      var shown = [];
-      data.series.forEach(function (ser, si) {
-        if (!off[ser.id]) shown.push({ser: ser, si: si});
-      });
-
-      var W = Math.max(280, box.clientWidth);
-      var H = W < 560 ? 240 : 340;
-      var max = 0;
-      shown.forEach(function (item) {
-        item.ser.points.forEach(function (p) { if (p.value > max) max = p.value; });
-      });
-      if (!max) max = 1;
-      var step = Math.pow(10, Math.floor(Math.log10(max)));
-      var top = Math.ceil(max / step) * step;
-
-      var m = {t: 12, r: W < 560 ? 8 : 92, b: 26, l: 46};
-      var iw = W - m.l - m.r, ih = H - m.t - m.b;
-      var xOf = function (i) { return m.l + (data.months.length < 2 ? 0 : i * iw / (data.months.length - 1)); };
-      var yOf = function (v) { return m.t + ih - (v / top) * ih; };
-
-      var s = svg("svg", {viewBox: "0 0 " + W + " " + H, role: "img",
-        "aria-label": "Heures regardées par mois sur Twitch, "
-          + shown.length + " séries affichées"});
-
-      var ax = svg("g", {class: "ax"});
-      var ticks = 4;
-      for (var t = 0; t <= ticks; t++) {
-        var v = top * t / ticks, y = yOf(v);
-        ax.append(svg("line", {x1: m.l, x2: W - m.r, y1: y, y2: y,
-          class: t === 0 ? "base" : null}));
-        var lab = svg("text", {x: m.l - 8, y: y + 4, "text-anchor": "end"});
-        lab.textContent = v >= 1e6 ? Math.round(v / 1e6) + " M" : Math.round(v / 1e3) + " k";
-        ax.append(lab);
-      }
-      var every = data.months.length > 60 ? 12 : 6;
-      data.months.forEach(function (mo, i) {
-        if (mo.slice(5) !== "01" || i % every !== 0) return;
-        var tx = svg("text", {x: xOf(i), y: H - 8, "text-anchor": "middle"});
-        tx.textContent = mo.slice(0, 4);
-        ax.append(tx);
-      });
-      s.append(ax);
-
-      var labels = [];
-      shown.forEach(function (item) {
-        var ser = item.ser, si = item.si;
-        var d = ser.points.map(function (p) {
-          return xOf(data.months.indexOf(p.month)) + "," + yOf(p.value);
-        }).join(" L");
-        var path = svg("path", {d: "M" + d, fill: "none", "stroke-width": 2,
-          "stroke-linejoin": "round", "stroke-linecap": "round",
-          "stroke-dasharray": SERIES_DASH[si % SERIES_DASH.length] || undefined});
-        path.style.stroke = ink(SERIES_INK[si % SERIES_INK.length]);
-        s.append(path);
-
-        if (W >= 560 && ser.points.length) {
-          var last = ser.points[ser.points.length - 1];
-          labels.push({
-            x: xOf(data.months.indexOf(last.month)) + 7,
-            y: yOf(last.value) + 4,
-            name: ser.name.length > 13 ? ser.name.slice(0, 12) + "…" : ser.name,
-          });
-        }
-      });
-
-      // Four lines that end close together would print four labels on top of
-      // each other; space them out from the top down.
-      labels.sort(function (a, b) { return a.y - b.y; });
-      var floor = m.t;
-      labels.forEach(function (item) {
-        var y = Math.max(item.y, floor + 11);
-        floor = y;
-        var tx = svg("text", {x: item.x, y: Math.min(y, m.t + ih), "font-size": 11});
-        tx.style.fill = ink("--ink-soft");
-        tx.textContent = item.name;
-        s.append(tx);
-      });
-
-      var rule = svg("line", {y1: m.t, y2: m.t + ih, "stroke-width": 1, opacity: 0});
-      rule.style.stroke = ink("--ink-faint");
-      s.append(rule);
-
-      var hit = svg("rect", {x: m.l, y: m.t, width: Math.max(0, iw), height: Math.max(0, ih),
-        fill: "transparent"});
-      hit.addEventListener("pointerleave", function () {
-        tip.style.opacity = 0; rule.setAttribute("opacity", 0);
-      });
-      hit.addEventListener("pointermove", function (ev) {
-        var r = s.getBoundingClientRect();
-        var px = (ev.clientX - r.left) * (W / r.width);
-        var i = Math.round((px - m.l) / (iw / Math.max(1, data.months.length - 1)));
-        i = Math.max(0, Math.min(data.months.length - 1, i));
-        var month = data.months[i], mx = xOf(i);
-        rule.setAttribute("x1", mx); rule.setAttribute("x2", mx); rule.setAttribute("opacity", 1);
-
-        var rows = [el("div", "tip-h", monthLabel(month))];
-        shown.forEach(function (item) {
-          var ser = item.ser;
-          var pt = null;
-          for (var k = 0; k < ser.points.length; k++) {
-            if (ser.points[k].month === month) { pt = ser.points[k]; break; }
-          }
-          var row = el("div", "tip-r");
-          var sw = el("i");
-          sw.style.background = ink(SERIES_INK[item.si % SERIES_INK.length]);
-          row.append(sw, el("span", null, ser.name),
-            el("b", null, pt ? hours(pt.value) + " h" : "hors top 200"));
-          rows.push(row);
-        });
-        tip.replaceChildren.apply(tip, rows);
-        tip.style.opacity = 1;
-        var w = tip.offsetWidth;
-        tip.style.left = Math.min(Math.max(0, mx * (box.clientWidth / W) - w / 2),
-                                  box.clientWidth - w) + "px";
-        tip.style.top = "0px";
-      });
-      s.append(hit);
-      box.append(s);
-    }
-
-    register(box, draw);
+    const items = [...LEADERS.map(id => series.get(id)), state.restOfGenre]
+      .map((item, i) => item?.points.length && {
+        name: item.name, points: item.points, color: ink(SERIES_INK[i]),
+        dash: SERIES_DASH[i] || undefined, format: value => n(value) + " h"
+      }).filter(Boolean);
+    monthlyChart($("[data-chart-twitch]"), items, {
+      title: "Heures regardées sur Twitch", legend: $("[data-legend]"), interactive: true
+    });
   }
 
-  /* ---- filtering a grid of cards ---------------------------------------- */
+  function indexed(twitch, youtube, reliability = {}) {
+    return [
+      {name: "Twitch", points: twitch, peak: reliability.twitchPeak, color: ink("--s2"), dash: "5 4"},
+      {name: "YouTube", points: youtube, peak: reliability.youtubePeak, color: ink("--s1"), youtube: true}
+    ];
+  }
 
-  /* The grids hold one card per game, which is more than fits on a screen once
-     the collection runs. Each card carries a search key and the input hides
-     what does not match. */
-  function wireFilter(kind, box) {
-    var input = document.querySelector('[data-filter="' + kind + '"]');
-    var count = document.querySelector('[data-filter-count="' + kind + '"]');
-    var controls = document.querySelector("[data-" + kind + "-controls]");
-    if (controls) controls.hidden = false;
-    if (!input) return;
+  function metrics(pairs) {
+    const list = el("dl", "metrics");
+    for (const [key, value] of pairs) {
+      const cell = el("div");
+      cell.append(el("dt", null, key), el("dd", null, value));
+      list.append(cell);
+    }
+    return list;
+  }
 
+  function filterCards(kind, cards) {
+    const input = $('[data-filter="' + kind + '"]');
+    const count = $('[data-filter-count="' + kind + '"]');
+    const container = $("[data-" + kind + "]");
+    const controls = $("[data-" + kind + "-controls]");
+    const sort = controls.querySelector("select");
+    const buttons = controls.querySelectorAll("[data-reliability]");
+    controls.hidden = false;
+    let status = "all";
+    const byName = (a, b) => a.name.localeCompare(b.name, "fr");
     function apply() {
-      var q = input.value.trim().toLowerCase();
-      var shown = 0, total = 0;
-      Array.prototype.forEach.call(box.children, function (card) {
-        total++;
-        var hit = !q || (card.dataset.key || "").indexOf(q) >= 0;
-        card.hidden = !hit;
-        if (hit) shown++;
-      });
-      if (count) {
-        count.textContent = q ? shown + " sur " + total + " jeux" : total + " jeux";
-      }
+      const query = input.value.trim().toLowerCase();
+      const selected = cards.filter(item => (status === "all" || item.status === status)
+        && (item.name + " " + item.id).toLowerCase().includes(query));
+      const key = sort?.value;
+      selected.sort((a, b) => !key || key === "name" ? byName(a, b) : b[key] - a[key] || byName(a, b));
+      container.replaceChildren(...selected.map(item => item.card));
+      if (!selected.length) container.append(el("p", "empty", "Aucun jeu ne correspond aux filtres."));
+      count.textContent = selected.length + " sur " + cards.length + (cards.length > 1 ? " jeux" : " jeu");
+      dismiss();
+      requestAnimationFrame(repaintAll);
     }
     input.addEventListener("input", apply);
+    sort?.addEventListener("change", apply);
+    buttons.forEach(button => button.addEventListener("click", () => {
+      status = button.dataset.reliability;
+      buttons.forEach(b => b.setAttribute("aria-pressed", String(button === b)));
+      apply();
+    }));
     apply();
   }
 
-  /* ---- YouTube against Twitch, on one indexed scale --------------------- */
-
-  function indexTo100(points) {
-    var max = 0, i;
-    for (i = 0; i < points.length; i++) if (points[i].value > max) max = points[i].value;
-    if (!max) return points.map(function (p) { return {month: p.month, value: 0}; });
-    return points.map(function (p) { return {month: p.month, value: 100 * p.value / max}; });
-  }
-
-  function peakMonth(points) {
-    var best = null, i;
-    for (i = 0; i < points.length; i++) {
-      if (!best || points[i].value > best.value) best = points[i];
-    }
-    return best ? best.month : null;
-  }
-
-  function monthsApart(a, b) {
-    return (parseInt(b.slice(0, 4), 10) * 12 + parseInt(b.slice(5, 7), 10)) -
-           (parseInt(a.slice(0, 4), 10) * 12 + parseInt(a.slice(5, 7), 10));
+  function leadText(lead) {
+    if (lead == null) return "Écart indéterminé";
+    if (!lead) return "Pics simultanés";
+    return (lead > 0 ? "YouTube" : "Twitch") + " en avance de " + Math.abs(lead) + " mois";
   }
 
   function renderCompare() {
-    if (!state.attention.length) return;
-    document.querySelector("[data-compare-empty]").hidden = true;
-    var box = $("[data-compare]");
-    box.hidden = false;
-
-    var twitchBy = {};
-    state.series.forEach(function (s) {
-      twitchBy[s.game_id] = s.points.map(function (pt) { return {month: pt[0], value: pt[1]}; });
-    });
-    var names = {};
-    state.games.forEach(function (g) { names[g.id] = g.name; });
-
-    var ytBy = {};
-    state.attention.forEach(function (r) {
-      var month = r.year + "-" + String(r.month).padStart(2, "0");
-      (ytBy[r.game_id] = ytBy[r.game_id] || []).push({month: month, value: r.index || 0});
-    });
-
-    var ids = Object.keys(ytBy).sort(function (a, b) {
-      return ytBy[b].length - ytBy[a].length;
-    });
-
-    box.replaceChildren.apply(box, ids.map(function (id) {
-      var yt = ytBy[id].slice().sort(function (a, b) { return a.month < b.month ? -1 : 1; });
-      var tw = indexTo100(twitchBy[id] || []);
-      var card = el("figure", "plot");
-      card.style.margin = "0";
-      card.dataset.key = ((names[id] || id) + " " + id).toLowerCase();
-
-      var head = el("div", "cmp-head");
-      head.append(el("span", "cmp-name", names[id] || id));
-
-      var ytPeak = peakMonth(yt), twPeak = peakMonth(tw);
-      if (ytPeak && twPeak) {
-        var gap = monthsApart(ytPeak, twPeak);
-        var chip = el("span", "cmp-gap");
-        if (gap > 0) {
-          chip.dataset.lead = "youtube";
-          chip.textContent = "YouTube en avance de " + gap + " mois";
-        } else if (gap < 0) {
-          chip.dataset.lead = "twitch";
-          chip.textContent = "Twitch en avance de " + (-gap) + " mois";
-        } else {
-          chip.textContent = "pics simultanés";
-        }
-        head.append(chip);
-      }
+    if (!attention.size) return;
+    const cards = [];
+    for (const [id, rows] of attention) {
+      const name = games.get(id)?.name || id;
+      const r = state.reliability[id];
+      const reliable = r.status === "fiable";
+      const card = el("article", "card comparison");
+      const head = el("div", "row");
+      head.append(el("h3", null, name), reliable
+        ? el("span", "badge reliable", leadText(r.leadMonths)) : el("span", "badge", "Provisoire"));
       card.append(head);
+      if (!reliable) card.append(el("p", "reason", r.limitingReason));
+      const peaks = [];
+      if (r.twitchPeak) peaks.push("Pic Twitch · " + monthLabel(r.twitchPeak));
+      if (r.youtubePeak) peaks.push("Pic YouTube · " + monthLabel(r.youtubePeak));
+      if (!reliable && r.leadMonths != null) peaks.push("Écart observé · " + leadText(r.leadMonths));
+      card.append(el("p", "subtitle", peaks.join("   /   ")));
 
-      var sub = el("p", "cmp-sub");
-      sub.textContent = ytPeak && twPeak
-        ? "pic YouTube " + monthLabel(ytPeak) + " · pic Twitch " + monthLabel(twPeak)
-        : "pics indéterminés";
-      card.append(sub);
-
-      // One month axis for both signals, so the offset between them is readable.
-      var monthSet = {};
-      yt.concat(tw).forEach(function (p) { monthSet[p.month] = true; });
-      var months = Object.keys(monthSet).sort();
-
-      var W = 420, H = 130, m = {t: 8, r: 6, b: 20, l: 6};
-      var iw = W - m.l - m.r, ih = H - m.t - m.b;
-      var xOf = function (mo) {
-        var i = months.indexOf(mo);
-        return m.l + (months.length < 2 ? 0 : i * iw / (months.length - 1));
-      };
-      var yOf = function (v) { return m.t + ih - (v / 100) * ih; };
-
-      var s = svg("svg", {viewBox: "0 0 " + W + " " + H, role: "img",
-        "aria-label": (names[id] || id) +
-          " : attention YouTube et audience Twitch, chacune ramenée sur 0 à 100"});
-
-      var ax = svg("g", {class: "ax"});
-      ax.append(svg("line", {x1: m.l, x2: W - m.r, y1: m.t + ih, y2: m.t + ih, class: "base"}));
-      months.forEach(function (mo, i) {
-        if (mo.slice(5) !== "01") return;
-        if (months.length > 40 && i % 24 !== 0) return;
-        var tx = svg("text", {x: xOf(mo), y: H - 6, "text-anchor": "middle"});
-        tx.textContent = mo.slice(0, 4);
-        ax.append(tx);
+      const hoursPoints = series.get(id)?.points || [];
+      const max = Math.max(1, ...hoursPoints.map(p => p[1]));
+      const tw = hoursPoints.map(([m, value]) => [m, value * 100 / max]);
+      const yt = Array.from(rows, ([m, row]) => [m, row.index]);
+      const box = el("div", "canvas");
+      card.append(box);
+      monthlyChart(box, indexed(tw, yt, r), {
+        title: name + ", indices Twitch et YouTube sur 100", commonWindow: r.commonWindow, bars: rows,
+        extra(month) {
+          const row = rows.get(month);
+          const info = [["Méthode A", percent(row?.share_a)]];
+          if (row?.commentsDated != null) info.push(["Commentaires datés", n(row.commentsDated)]);
+          return info;
+        }
       });
-      s.append(ax);
-
-      function trace(points, colour, dashed) {
-        if (!points.length) return;
-        var d = points.map(function (p) { return xOf(p.month) + "," + yOf(p.value); }).join(" L");
-        var path = svg("path", {d: "M" + d, fill: "none", "stroke-width": 2,
-          "stroke-linejoin": "round", "stroke-linecap": "round",
-          "stroke-dasharray": dashed ? "3 3" : undefined});
-        path.style.stroke = ink(colour);
-        s.append(path);
-      }
-      trace(tw, "--s2", true);
-      trace(yt, "--s1", false);
-
-      [[twPeak, "--s2"], [ytPeak, "--s1"]].forEach(function (pair) {
-        if (!pair[0]) return;
-        var dot = svg("circle", {cx: xOf(pair[0]), cy: yOf(100), r: 3.2});
-        dot.style.fill = ink(pair[1]);
-        s.append(dot);
-      });
-
-      card.append(s);
-
-      var key = el("div", "cmp-key");
-      [["--s1", "attention YouTube"], ["--s2", "heures Twitch"]].forEach(function (k) {
-        var sp = el("span");
-        var sw = el("i");
-        sw.style.background = ink(k[0]);
-        sp.append(sw, el("span", null, k[1]));
-        key.append(sp);
-      });
-      card.append(key);
-      return card;
-    }));
-
-    wireFilter("compare", box);
+      card.append(metrics([
+        ["Méthode A au pic", r.youtubePeak ? percent(r.shareAAtPeak) : "n. d."],
+        ["Couverture vues", percent(r.viewCoverage)],
+        ["Tranches", n(r.slicesDone) + " / " + n(r.slicesPlanned) + " · " + percent(r.slicesDoneRatio)]
+      ]));
+      cards.push({card, name, id, status: r.status, coverage: r.viewCoverage,
+        hours: games.get(id)?.hours || 0, gap: r.leadMonths == null ? -1 : Math.abs(r.leadMonths)});
+    }
+    filterCards("compare", cards);
   }
 
-  /* ---- franchises -------------------------------------------------------- */
+  function renderWho() {
+    if (!attention.size) return;
+    const cards = [];
+    for (const [id, rows] of attention) {
+      const name = games.get(id)?.name || id;
+      const card = el("article", "card");
+      const box = el("div", "canvas");
+      card.append(el("h3", null, name), box);
+      const specs = [
+        ["hhi", "HHI", "--s1", undefined, n],
+        ["topShare", "Première chaîne", "--s2", "5 3", percent],
+        ["shorts", "Shorts", "--s3", "1 4", percent]
+      ];
+      const items = specs.map(([key, title, color, dash, format]) => ({
+        name: title, color: ink(color), dash, format,
+        points: Array.from(rows, ([m, row]) => [m, row[key]]).filter(p => p[1] != null)
+      }));
+      monthlyChart(box, items, {title: name + ", concentration et formats", top: 1, rows,
+        extra(month) {
+          const row = rows.get(month);
+          return row?.medianSubs == null ? [] : [["Abonnés médians", n(row.medianSubs)]];
+        }
+      });
+      const latest = Array.from(rows).at(-1);
+      const values = specs.map(([key, title, , , format]) =>
+        [title, latest[1][key] == null ? "n. d." : format(latest[1][key])]);
+      const subs = Array.from(rows).reverse().find(([, row]) => row.medianSubs != null);
+      if (subs) values.push(["Abonnés médians" + (subs[0] === latest[0] ? "" : " · " + monthLabel(subs[0])),
+        n(subs[1].medianSubs)]);
+      card.append(el("p", "hint", "Dernier mois · " + monthLabel(latest[0])), metrics(values));
+      cards.push({name, id, card});
+    }
+    filterCards("who", cards);
+  }
 
   function renderFranchises() {
-    var all = state.franchises || [];
-    var usable = all.filter(function (f) { return f.twitch.length; });
-    if (!usable.length) return;
-
-    document.querySelector("[data-franchise-empty]").hidden = true;
-    var box = $("[data-franchise]");
-    box.hidden = false;
-
-    box.replaceChildren.apply(box, usable.map(function (f) {
-      var card = el("figure", "plot");
-      card.style.margin = "0";
-
-      var head = el("div", "cmp-head");
-      head.append(el("span", "cmp-name", f.title));
-      var ytPeak = f.youtube.length ? peakOf(f.youtube) : null;
-      var twPeak = peakOf(f.twitch);
-      if (ytPeak && twPeak) {
-        var gap = monthsApart(ytPeak, twPeak);
-        var chip = el("span", "cmp-gap");
-        if (gap > 0) { chip.dataset.lead = "youtube"; chip.textContent = "YouTube en avance de " + gap + " mois"; }
-        else if (gap < 0) { chip.dataset.lead = "twitch"; chip.textContent = "Twitch en avance de " + (-gap) + " mois"; }
-        else { chip.textContent = "pics simultanés"; }
-        head.append(chip);
+    const grid = $("[data-franchise]");
+    for (const f of state.franchises) {
+      if (!f.twitch.length && !f.youtube.length) continue;
+      $("[data-franchise-empty]").hidden = true;
+      grid.hidden = false;
+      const card = el("article", "card");
+      const box = el("div", "canvas");
+      const members = f.membersPresent.map(id => games.get(id)?.name || id);
+      card.append(el("h3", null, f.title), el("p", "subtitle", members.join(" + ")), box);
+      const items = indexed(f.twitch, f.youtube);
+      const peaks = [];
+      for (const item of items) {
+        if (!item.points.length) continue;
+        item.peak = item.points.reduce((best, p) => p[1] > best[1] ? p : best)[0];
+        peaks.push(["Pic " + item.name, monthLabel(item.peak)]);
       }
-      card.append(head);
-
-      var sub = el("p", "cmp-sub");
-      sub.textContent = f.membersPresent.join(" + ")
-        + (f.youtube.length
-            ? " · pic Twitch " + monthLabel(twPeak)
-              + (ytPeak ? " · pic YouTube " + monthLabel(ytPeak) : "")
-            : " · pas encore de données YouTube");
-      card.append(sub);
-
-      card.append(twoSeriesChart(f.twitch, f.youtube, f.title));
-
-      var key = el("div", "cmp-key");
-      [["--s1", "attention YouTube"], ["--s2", "heures Twitch"]].forEach(function (k) {
-        var sp = el("span");
-        var sw = el("i");
-        sw.style.background = ink(k[0]);
-        sp.append(sw, el("span", null, k[1]));
-        key.append(sp);
-      });
-      card.append(key);
-      return card;
-    }));
+      monthlyChart(box, items, {title: f.title + ", indices par franchise"});
+      card.append(metrics(peaks));
+      card.append(el("p", "hint", f.youtube.length
+        ? "Jeux avec données YouTube · " + f.membersWithAttention.map(id => games.get(id)?.name || id).join(", ")
+        : "Données YouTube en attente."));
+      grid.append(card);
+    }
   }
 
-  function peakOf(points) {
-    var best = null;
-    points.forEach(function (p) { if (!best || p[1] > best[1]) best = p; });
-    return best ? best[0] : null;
-  }
-
-  function twoSeriesChart(twitch, youtube, label) {
-    var monthSet = {};
-    twitch.concat(youtube).forEach(function (p) { monthSet[p[0]] = true; });
-    var months = Object.keys(monthSet).sort();
-
-    var W = 420, H = 130, m = {t: 8, r: 6, b: 20, l: 6};
-    var iw = W - m.l - m.r, ih = H - m.t - m.b;
-    var xOf = function (mo) {
-      var i = months.indexOf(mo);
-      return m.l + (months.length < 2 ? 0 : i * iw / (months.length - 1));
-    };
-    var yOf = function (v) { return m.t + ih - (v / 100) * ih; };
-
-    var s = svg("svg", {viewBox: "0 0 " + W + " " + H, role: "img",
-      "aria-label": label + " : attention YouTube et audience Twitch, chacune sur 0 à 100"});
-
-    var ax = svg("g", {class: "ax"});
-    ax.append(svg("line", {x1: m.l, x2: W - m.r, y1: m.t + ih, y2: m.t + ih, class: "base"}));
-    months.forEach(function (mo, i) {
-      if (mo.slice(5) !== "01") return;
-      if (months.length > 40 && i % 24 !== 0) return;
-      var tx = svg("text", {x: xOf(mo), y: H - 6, "text-anchor": "middle"});
-      tx.textContent = mo.slice(0, 4);
-      ax.append(tx);
+  function inspectMark(mark, title, rows) {
+    mark.setAttribute("tabindex", "0");
+    mark.setAttribute("aria-label", [title, ...rows.map(row => row.join(" "))].join(", "));
+    mark.addEventListener("pointermove", e => showTip(e.clientX, e.clientY, title, rows));
+    mark.addEventListener("pointerleave", dismiss);
+    mark.addEventListener("focus", () => {
+      const rect = mark.getBoundingClientRect();
+      showTip(rect.left + rect.width / 2, rect.top + rect.height / 2, title, rows);
     });
-    s.append(ax);
-
-    [[twitch, "--s2", "3 3"], [youtube, "--s1", null]].forEach(function (spec) {
-      if (spec[0].length < 2) return;
-      var d = spec[0].map(function (p) { return xOf(p[0]) + "," + yOf(p[1]); }).join(" L");
-      var path = svg("path", {d: "M" + d, fill: "none", "stroke-width": 2,
-        "stroke-linejoin": "round", "stroke-linecap": "round",
-        "stroke-dasharray": spec[2] || undefined});
-      path.style.stroke = ink(spec[1]);
-      s.append(path);
-    });
-    return s;
-  }
-
-  /* ---- the genre's chronology ------------------------------------------- */
-
-  function gameSpans() {
-    var byId = {};
-    state.games.forEach(function (g) { byId[g.id] = g; });
-    return state.series.map(function (ser) {
-      var months = ser.points.map(function (p) { return p[0]; }).sort();
-      var peak = ser.points.reduce(function (best, p) {
-        return !best || p[1] > best[1] ? p : best;
-      }, null);
-      return {
-        id: ser.game_id,
-        name: ser.name,
-        months: months,
-        first: months[0],
-        last: months[months.length - 1],
-        peak: peak ? peak[0] : null,
-        hours: (byId[ser.game_id] || {}).hours || 0,
-        enabled: (byId[ser.game_id] || {}).enabled,
-      };
-    }).filter(function (g) { return g.months.length; })
-      .sort(function (a, b) { return a.first < b.first ? -1 : a.first > b.first ? 1 : 0; });
-  }
-
-  function allMonths() {
-    var set = {};
-    state.series.forEach(function (s) {
-      s.points.forEach(function (p) { set[p[0]] = true; });
-    });
-    return Object.keys(set).sort();
   }
 
   function renderChrono() {
-    var box = $("[data-chart-chrono]");
-    var showModes = $("[data-chrono-modes]");
-    var byVolume = $("[data-chrono-sort]");
-    var all = gameSpans();
-    var months = allMonths();
-    if (!all.length || !months.length) {
-      box.replaceChildren(el("p", "note", "Pas de série Twitch chargée."));
+    const box = $("[data-chart-chrono]");
+    const modes = $("[data-chrono-modes]");
+    const volume = $("[data-chrono-sort]");
+    const points = state.series.flatMap(s => s.points.map(p => p[0])).sort();
+    if (!points.length) {
+      box.replaceChildren(el("p", "hint", "Aucune série Twitch disponible."));
       return;
     }
-
-    function selection() {
-      var list = all.filter(function (g) {
-        return g.enabled || (showModes && showModes.checked);
-      });
-      if (byVolume && byVolume.checked) {
-        list = list.slice().sort(function (a, b) { return (b.hours || 0) - (a.hours || 0); });
-      }
-      return list;
-    }
-
     function draw() {
-      var games = selection();
-      box.replaceChildren();
-      if (!games.length) {
-        box.replaceChildren(el("p", "note", "Aucun jeu sélectionné."));
-        return;
-      }
-      var W = Math.max(300, box.clientWidth);
-      var rowH = 15, labelW = W < 620 ? 0 : 160;
-      var m = {t: 8, r: 10, b: 24, l: labelW};
-      var H = m.t + games.length * rowH + m.b;
-      var iw = W - m.l - m.r;
-      var xOf = function (mo) {
-        return m.l + months.indexOf(mo) * iw / Math.max(1, months.length - 1);
-      };
-      var cellW = Math.max(1.4, iw / months.length);
-
-      var s = svg("svg", {viewBox: "0 0 " + W + " " + H, role: "img",
-        "aria-label": "Présence de " + games.length
-          + " jeux au top 200 Twitch, "
-          + (byVolume && byVolume.checked ? "du plus regardé au moins regardé"
-                                          : "du plus ancien arrivé au plus récent")});
-
-      var ax = svg("g", {class: "ax"});
-      months.forEach(function (mo) {
-        if (mo.slice(5) !== "01" || parseInt(mo.slice(0, 4), 10) % 2) return;
-        var x = xOf(mo);
-        ax.append(svg("line", {x1: x, x2: x, y1: m.t, y2: m.t + games.length * rowH}));
-        var tx = svg("text", {x: x, y: H - 8, "text-anchor": "middle"});
-        tx.textContent = mo.slice(0, 4);
-        ax.append(tx);
+      const list = state.shape.filter(g => g.enabled || modes.checked);
+      list.sort((a, b) => volume.checked ? b.hours - a.hours : a.first.localeCompare(b.first));
+      const width = Math.max(660, box.clientWidth), left = 184;
+      const height = 36 + list.length * 24;
+      const span = width - left - 14;
+      const cell = span / (monthIndex(points.at(-1)) - monthIndex(points[0]) + 1);
+      const scale = buildMonthlyScale(points[0], points.at(-1), left + cell / 2, span - cell);
+      const drawing = canvas(width, height, "Présence mensuelle dans le top 200 Twitch");
+      drawing.style.minWidth = width + "px";
+      dates(drawing, scale, 15, span);
+      scale.months.forEach(m => {
+        const x = scale.x(m);
+        if (m.endsWith("-01")) drawing.append(svg("line", {x1: x, x2: x, y1: 24, y2: height, class: "gridline"}));
       });
-      s.append(ax);
-
-      games.forEach(function (g, i) {
-        var y = m.t + i * rowH;
-        var row = svg("g", {class: "chrono-row"});
-        var tip = svg("title");
-        tip.textContent = g.name + " — " + g.months.length + " mois, "
-          + g.first + " à " + g.last + ", pic " + (g.peak || "?")
-          + ", " + hours(g.hours || 0) + " h regardées";
-        row.append(tip);
-        row.append(svg("rect", {x: 0, y: y + 1, width: W, height: rowH - 2,
-          class: "heat-row-bg"}));
-
-        g.months.forEach(function (mo) {
-          var bar = svg("rect", {x: xOf(mo) - cellW / 2, y: y + 2,
-            width: cellW, height: rowH - 5, class: "chrono-bar"});
-          bar.style.fill = g.enabled ? ink("--s1") : ink("--s-other");
-          bar.style.opacity = g.enabled ? 0.55 : 0.3;
-          row.append(bar);
-        });
-
-        if (g.peak) {
-          var mark = svg("line", {x1: xOf(g.peak), x2: xOf(g.peak),
-            y1: y + 1, y2: y + rowH - 2, "stroke-width": 1.6});
-          mark.style.stroke = ink("--s2");
-          row.append(mark);
+      list.forEach((game, i) => {
+        const y = 28 + i * 24;
+        const row = svg("g", {class: "chrono-row"});
+        row.append(svg("rect", {x: 0, y, width, height: 24, class: "heat-row-bg"}),
+          label(left - 12, y + 16, game.name.length > 24 ? game.name.slice(0, 23) + "…" : game.name, "end"));
+        for (const segment of splitSegments(series.get(game.game_id)?.points || [])) {
+          row.append(svg("rect", {x: scale.x(segment[0][0]) - cell / 2, y: y + 6,
+            width: cell * segment.length, height: 12, rx: 2,
+            fill: ink(game.enabled ? "--s1" : "--s-other"), opacity: 0.67}));
         }
-
-        if (labelW) {
-          var label = svg("text", {x: labelW - 8, y: y + rowH / 2 + 3,
-            "text-anchor": "end", "font-size": 10});
-          label.style.fill = g.enabled ? ink("--ink-soft") : ink("--ink-faint");
-          label.textContent = g.name.length > 24 ? g.name.slice(0, 23) + "…" : g.name;
-          row.append(label);
-        }
-        s.append(row);
+        const x = scale.x(game.peak);
+        row.append(svg("line", {x1: x, x2: x, y1: y + 2, y2: y + 21, stroke: ink("--s2"), "stroke-width": 2.5}));
+        inspectMark(row, game.name, [
+          ["Période", monthLabel(game.first) + " – " + monthLabel(game.last)],
+          ["Top 200", n(game.months) + " mois"], ["Pic", monthLabel(game.peak)],
+          ["Heures au pic", n(game.peakHours)], ["Heures cumulées", n(game.hours)]
+        ]);
+        drawing.append(row);
       });
-      box.append(s);
+      box.replaceChildren(drawing);
     }
-
-    [showModes, byVolume].forEach(function (input) {
-      if (input) input.addEventListener("change", draw);
-    });
+    [modes, volume].forEach(input => input.addEventListener("change", draw));
     register(box, draw);
   }
-
-  /* ---- rise against decline -------------------------------------------- */
 
   function renderShape() {
-    var box = $("[data-chart-shape]");
-    var games = gameSpans().filter(function (g) { return g.peak && g.months.length >= 3; });
-    if (!games.length) { box.replaceChildren(el("p", "note", "Pas assez de données.")); return; }
-
-    function monthsApartLocal(a, b) {
-      return (parseInt(b.slice(0, 4), 10) * 12 + parseInt(b.slice(5, 7), 10)) -
-             (parseInt(a.slice(0, 4), 10) * 12 + parseInt(a.slice(5, 7), 10));
+    const box = $("[data-chart-shape]");
+    const points = state.shape.slice().sort((a, b) => b.hours - a.hours);
+    if (!points.length) {
+      box.append(el("p", "hint", "Aucun cycle disponible."));
+      return;
     }
-    var pts = games.map(function (g) {
-      return {
-        name: g.name, hours: g.hours, enabled: g.enabled,
-        rise: monthsApartLocal(g.first, g.peak),
-        fall: monthsApartLocal(g.peak, g.last),
-      };
-    });
-
-    function draw() {
-      box.replaceChildren();
-      var W = Math.max(300, box.clientWidth);
-      var H = W < 560 ? 320 : 400;
-      var m = {t: 14, r: 14, b: 38, l: 44};
-      var maxRise = Math.max.apply(null, pts.map(function (p) { return p.rise; })) + 2;
-      var maxFall = Math.max.apply(null, pts.map(function (p) { return p.fall; })) + 2;
-      var lim = Math.max(maxRise, maxFall);
-      var xOf = function (v) { return m.l + v / lim * (W - m.l - m.r); };
-      var yOf = function (v) { return H - m.b - v / lim * (H - m.t - m.b); };
-      var maxHours = Math.max.apply(null, pts.map(function (p) { return p.hours; })) || 1;
-
-      var s = svg("svg", {viewBox: "0 0 " + W + " " + H, role: "img",
-        "aria-label": "Mois jusqu'au pic contre mois après le pic, un point par jeu"});
-
-      var ax = svg("g", {class: "ax"});
-      for (var t = 0; t <= 4; t++) {
-        var v = Math.round(lim * t / 4);
-        ax.append(svg("line", {x1: m.l, x2: W - m.r, y1: yOf(v), y2: yOf(v),
-          class: t === 0 ? "base" : null}));
-        var ly = svg("text", {x: m.l - 8, y: yOf(v) + 4, "text-anchor": "end"});
-        ly.textContent = v;
-        ax.append(ly);
-        var lx = svg("text", {x: xOf(v), y: H - 20, "text-anchor": "middle"});
-        lx.textContent = v;
-        ax.append(lx);
+    const maximum = Math.max(1, ...points.flatMap(g => [g.riseMonths, g.halfLifeMonths]));
+    const tick = Math.max(1, niceStep(maximum));
+    const limit = Math.ceil(maximum / tick) * tick;
+    const duration = (value, censored) => (censored ? "au moins " : "") + value + " mois";
+    register(box, () => {
+      const width = Math.max(260, box.clientWidth);
+      const height = Math.min(500, Math.max(310, width * 0.58));
+      const x = v => 44 + v / limit * (width - 70);
+      const y = v => height - 58 - v / limit * (height - 102);
+      const drawing = canvas(width, height, "Montée et demi-vie durable, en mois");
+      drawing.append(label(0, 12, "Demi-vie durable (mois)", "start"),
+        label(width / 2, height - 5, "Montée jusqu’au pic (mois)"));
+      for (let i = 0; i <= limit; i += tick) {
+        drawing.append(svg("line", {x1: x(0), x2: x(limit), y1: y(i), y2: y(i), class: "gridline"}),
+          svg("line", {y1: y(0), y2: y(limit), x1: x(i), x2: x(i), class: "gridline"}),
+          label(19, y(i) + 4, i, "end"), label(x(i), height - 30, i));
       }
-      var xt = svg("text", {x: (m.l + W - m.r) / 2, y: H - 4, "text-anchor": "middle"});
-      xt.textContent = "mois jusqu'au pic";
-      ax.append(xt);
-      s.append(ax);
-
-      // The diagonal: above it a game lasted longer than it took to rise.
-      var diag = svg("line", {x1: xOf(0), y1: yOf(0), x2: xOf(lim), y2: yOf(lim),
-        "stroke-dasharray": "4 4", "stroke-width": 1});
-      diag.style.stroke = ink("--ink-faint");
-      s.append(diag);
-
-      pts.forEach(function (p) {
-        var r = 3 + 9 * Math.sqrt(p.hours / maxHours);
-        var g = svg("g");
-        var tip = svg("title");
-        tip.textContent = p.name + " — " + p.rise + " mois pour monter, "
-          + p.fall + " mois après le pic";
-        var c = svg("circle", {cx: xOf(p.rise), cy: yOf(p.fall), r: r.toFixed(1)});
-        c.style.fill = p.enabled ? ink("--s3") : ink("--s-other");
-        c.style.opacity = 0.45;
-        c.style.stroke = p.enabled ? ink("--s3") : ink("--s-other");
-        g.append(tip, c);
-        if (r > 8) {
-          var lab = svg("text", {x: xOf(p.rise), y: yOf(p.fall) - r - 4,
-            "text-anchor": "middle", class: "dot-label"});
-          lab.style.fill = ink("--ink-soft");
-          lab.textContent = p.name.length > 18 ? p.name.slice(0, 17) + "…" : p.name;
-          g.append(lab);
-        }
-        s.append(g);
-      });
-
-      var yt = svg("text", {x: 10, y: m.t + 4, "font-size": 11});
-      yt.style.fill = ink("--ink-faint");
-      yt.textContent = "mois après";
-      s.append(yt);
-      box.append(s);
-    }
-
-    register(box, draw);
-  }
-
-  /* ---- who publishes --------------------------------------------------- */
-
-  function renderWho() {
-    if (!state.attention.length) return;
-    $("[data-who-empty]").hidden = true;
-    var box = $("[data-who]");
-    box.hidden = false;
-
-    var names = {};
-    state.games.forEach(function (g) { names[g.id] = g.name; });
-    var byGame = {};
-    state.attention.forEach(function (r) {
-      if (r.hhi === null || r.hhi === undefined) return;
-      (byGame[r.game_id] = byGame[r.game_id] || []).push(r);
+      drawing.append(svg("line", {x1: x(0), y1: y(0), x2: x(limit), y2: y(limit), class: "cursor"}));
+      for (const game of points) {
+        const color = ink(game.enabled ? "--s1" : "--s-other");
+        const censored = game.riseCensored || game.halfLifeCensored;
+        const mark = svg("circle", {cx: x(game.riseMonths), cy: y(game.halfLifeMonths),
+          r: 4 + 13 * Math.sqrt(game.hours / (points[0].hours || 1)),
+          fill: censored ? ink("--paper") : color, stroke: color, "stroke-width": 2});
+        inspectMark(mark, game.name, [
+          ["Montée", duration(game.riseMonths, game.riseCensored)],
+          ["Demi-vie durable", duration(game.halfLifeMonths, game.halfLifeCensored)],
+          ["Présence après le pic", duration(game.presenceAfterPeakMonths, false)],
+          ["Heures cumulées", n(game.hours)]
+        ]);
+        drawing.append(mark);
+      }
+      box.replaceChildren(drawing);
     });
-
-    var cards = Object.keys(byGame).sort().map(function (id) {
-      var rows = byGame[id].slice().sort(function (a, b) {
-        return (a.year - b.year) || (a.month - b.month);
-      });
-      var card = el("figure", "plot");
-      card.style.margin = "0";
-      card.dataset.key = ((names[id] || id) + " " + id).toLowerCase();
-      var head = el("div", "who-head");
-      head.append(el("span", "who-name", names[id] || id));
-      var mean = rows.reduce(function (t, r) { return t + r.hhi; }, 0) / rows.length;
-      head.append(el("span", "who-note",
-        "Herfindahl moyen " + mean.toFixed(2).replace(".", ",")));
-      card.append(head);
-
-      var W = 420, H = 110, m = {t: 10, r: 8, b: 20, l: 30};
-      var iw = W - m.l - m.r, ih = H - m.t - m.b;
-      var xOf = function (i) { return m.l + (rows.length < 2 ? 0 : i * iw / (rows.length - 1)); };
-      var yOf = function (v) { return m.t + ih - v * ih; };
-      var s = svg("svg", {viewBox: "0 0 " + W + " " + H, role: "img",
-        "aria-label": "Concentration des vues entre chaînes pour " + (names[id] || id)});
-
-      var ax = svg("g", {class: "ax"});
-      [0, 0.5, 1].forEach(function (v) {
-        ax.append(svg("line", {x1: m.l, x2: W - m.r, y1: yOf(v), y2: yOf(v),
-          class: v === 0 ? "base" : null}));
-        var t = svg("text", {x: m.l - 6, y: yOf(v) + 4, "text-anchor": "end"});
-        t.textContent = v === 0 ? "0" : v === 1 ? "1" : "0,5";
-        ax.append(t);
-      });
-      rows.forEach(function (r, i) {
-        if (r.month !== 1) return;
-        var t = svg("text", {x: xOf(i), y: H - 6, "text-anchor": "middle"});
-        t.textContent = r.year;
-        ax.append(t);
-      });
-      s.append(ax);
-
-      [["hhi", "--s1", null], ["topShare", "--s4", "4 3"], ["shorts", "--s3", "2 3"]]
-        .forEach(function (spec) {
-          var pts = rows.map(function (r, i) {
-            var v = r[spec[0]];
-            return v === null || v === undefined ? null : xOf(i) + "," + yOf(v);
-          }).filter(Boolean);
-          if (pts.length < 2) return;
-          var path = svg("path", {d: "M" + pts.join(" L"), fill: "none",
-            "stroke-width": 1.8, "stroke-dasharray": spec[2] || undefined,
-            "stroke-linejoin": "round"});
-          path.style.stroke = ink(spec[1]);
-          s.append(path);
-        });
-      card.append(s);
-
-      var key = el("div", "cmp-key");
-      [["--s1", "Herfindahl des chaînes", null],
-       ["--s4", "part de la 1re chaîne", "dashed"],
-       ["--s3", "part de Shorts", "dotted"]].forEach(function (k) {
-        var sp = el("span");
-        var sw = el("i");
-        if (k[2]) {
-          sw.style.background = "none";
-          sw.style.borderTop = "2px " + k[2] + " " + ink(k[0]);
-        } else {
-          sw.style.background = ink(k[0]);
-        }
-        sp.append(sw, el("span", null, k[1]));
-        key.append(sp);
-      });
-      card.append(key);
-      return card;
-    });
-
-    box.replaceChildren.apply(box, cards);
-    wireFilter("who", box);
   }
 
   /* ---- roster ---------------------------------------------------------- */
 
-  var TEXT_KEYS = ["name", "role", "first", "peak"];
+  var TEXT_KEYS = ["name", "role", "first", "peak", "reliabilityStatus"];
   var rosterSort = {key: "hours", dir: -1};
 
   function renderRoster() {
@@ -995,7 +692,17 @@
       hoursCell.append(bar);
       tr.append(hoursCell);
 
-      tr.append(el("td", "num", n(g.slices)));
+      tr.append(el("td", "num", n(g.slicesDone) + " / " + n(g.slices)));
+      const coverage = el("td", "num", percent(g.viewCoverage));
+      const barViews = el("progress");
+      barViews.value = g.viewCoverage;
+      barViews.setAttribute("aria-label", "Couverture des vues");
+      coverage.append(barViews);
+      const status = el("td");
+      const reliable = g.reliabilityStatus === "fiable";
+      status.append(el("span", reliable ? "badge reliable" : "badge",
+        reliable ? "Fiable" : g.reliabilityStatus ? "Provisoire" : "n. d."));
+      tr.append(coverage, status);
       return tr;
     }
 
@@ -1010,6 +717,7 @@
     }
 
     heads.forEach(function (th) {
+      th.replaceChildren(el("button", null, th.textContent));
       th.addEventListener("click", function () {
         var key = th.dataset.sort;
         if (rosterSort.key === key) {
@@ -1025,12 +733,6 @@
     });
     if (input) input.addEventListener("input", paintRows);
     paintRows();
-  }
-
-  function renderFooter() {
-    var d = new Date(state.generatedAt);
-    $("[data-generated]").textContent = "le " + d.toLocaleDateString("fr-FR") +
-      " à " + d.toLocaleTimeString("fr-FR", {hour: "2-digit", minute: "2-digit"});
   }
 
   /* ---- the game x tag matrix -------------------------------------------- */
@@ -1059,6 +761,11 @@
   }
 
   function loadMatrix() {
+    if (!state.genresLocal) {
+      matrix.payload = {available: false, reason: "disabled"};
+      renderMatrix();
+      return;
+    }
     if (matrix.loading) return;
     matrix.loading = true;
     var note = $("[data-matrix-count]");
@@ -1386,6 +1093,7 @@
     });
 
     function show(id, focus) {
+      dismiss();
       buttons.forEach(function (button, i) {
         var on = button.id === id;
         button.setAttribute("aria-selected", on ? "true" : "false");
@@ -1428,10 +1136,8 @@
     });
   }
 
-  renderStrip();
-  renderCalendar();
-  renderReadout();
-  tickReset();
+  initTheme();
+  renderCollection();
   renderTwitch();
   renderCompare();
   renderFranchises();
@@ -1439,7 +1145,6 @@
   renderShape();
   renderWho();
   renderRoster();
-  renderFooter();
   wireMatrixControls();
   tabs();
 })();
