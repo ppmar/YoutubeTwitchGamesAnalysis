@@ -94,6 +94,10 @@ class TestDataMinimisation:
     def test_nothing_identifying_is_stored(
         self, seeded: object, client: YouTubeClient
     ) -> None:
+        import gzip
+
+        from ytcollector.models import RawResponse
+
         add_video(seeded, "v1")
         seeded.commit()  # type: ignore[attr-defined]
         responses.add(responses.GET, f"{API_ROOT}/commentThreads",
@@ -107,6 +111,27 @@ class TestDataMinimisation:
         assert "Some Person" not in blob
         assert "UCsecret" not in blob
         assert "a comment body" not in blob
+
+        raw_rows = list(seeded.scalars(select(RawResponse)))  # type: ignore[attr-defined]
+        assert [r for r in raw_rows if r.endpoint == "commentThreads"] == []
+        for raw in raw_rows:
+            decoded = gzip.decompress(raw.body_gzip).decode()
+            assert "Some Person" not in decoded
+            assert "UCsecret" not in decoded
+            assert "a comment body" not in decoded
+
+    @responses.activate
+    def test_comment_threads_requests_only_minimal_fields(
+        self, seeded: object, client: YouTubeClient
+    ) -> None:
+        add_video(seeded, "v1")
+        seeded.commit()  # type: ignore[attr-defined]
+        responses.add(responses.GET, f"{API_ROOT}/commentThreads",
+                      json=page([thread("c1", "2020-02-01T00:00:00Z")]))
+
+        stage.run(seeded, client, "s")  # type: ignore[arg-type]
+
+        assert "fields=" in responses.calls[0].request.url
 
     def test_the_comment_id_is_hashed_not_kept(self) -> None:
         digest = stage.hash_comment_id("UgzABC123")

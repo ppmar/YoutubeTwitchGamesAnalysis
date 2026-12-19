@@ -40,6 +40,10 @@ UNIT_COST = {
     "playlistItems": 1,
     "commentThreads": 1,
 }
+COMMENT_THREADS_FIELDS = (
+    "nextPageToken,items(id,snippet(totalReplyCount,"
+    "topLevelComment/snippet(publishedAt,likeCount)))"
+)
 
 QUOTA_REASONS = {"quotaExceeded", "rateLimitExceeded", "dailyLimitExceeded"}
 # The daily search quota is refused as 429 rateLimitExceeded, not only as the 403
@@ -119,6 +123,12 @@ class YouTubeClient:
         errors = (body.get("error") or {}).get("errors") or [{}]
         return str(errors[0].get("reason", ""))
 
+    def _redact(self, text: str) -> str:
+        """Strip the API key from any error or diagnostic string."""
+        if self._api_key and self._api_key in text:
+            return text.replace(self._api_key, "[REDACTED]")
+        return text
+
     def _charge(self, endpoint: str) -> None:
         """Count a request that is about to be, or has just been, emitted."""
         if endpoint == SEARCH_ENDPOINT:
@@ -132,7 +142,14 @@ class YouTubeClient:
         else:
             self.tracker.check_units(UNIT_COST.get(endpoint, 1), reserve=reserve)
 
-    def call(self, endpoint: str, params: dict[str, Any], reserve: int = 0) -> dict:
+    def call(
+        self,
+        endpoint: str,
+        params: dict[str, Any],
+        reserve: int = 0,
+        *,
+        cache: bool = True,
+    ) -> dict:
         """Send one request, honouring the budget, retries and the cache.
 
         ``params`` never contains the key: it is added to the query string here and
@@ -140,31 +157,49 @@ class YouTubeClient:
         """
         clean = {k: v for k, v in params.items() if v is not None and k != "key"}
 
-        # Refuse before spending, not after.
-        self._check_budget(endpoint, reserve=reserve)
-
         url = f"{API_ROOT}/{endpoint}"
         last_error: ApiError | None = None
 
         for attempt in range(1, self.max_retries + 1):
+            # Refuse before every outbound attempt, including retries.
+            self._check_budget(endpoint, reserve=reserve)
+
             query = urlencode({**clean, "key": self._api_key})
             logger.debug("GET %s/%s params=%s", API_ROOT, endpoint, clean)
 
-            response = self.http.get(f"{url}?{query}", timeout=self.timeout)
+            try:
+                response = self.http.get(f"{url}?{query}", timeout=self.timeout)
+            except requests.RequestException as exc:
+                last_error = ApiError(endpoint, 0, type(exc).__name__, "network request failed")
+                if attempt < self.max_retries:
+                    delay = self.backoff_factor ** (attempt - 1)
+                    logger.info("%s network error (%s), retrying in %.1fs", endpoint, type(exc).__name__, delay)
+                    time.sleep(delay)
+                    continue
+                raise last_error from None
+
             # The request reached Google, so it is paid for whatever comes back.
             self._charge(endpoint)
 
             try:
                 body = response.json()
             except ValueError:
+                if response.ok:
+                    raise ApiError(
+                        endpoint,
+                        response.status_code,
+                        "invalidJson",
+                        "response body is not valid JSON",
+                    ) from None
                 body = {}
 
             if response.ok:
-                self._cache(endpoint, clean, response.status_code, body)
+                if cache:
+                    self._cache(endpoint, clean, response.status_code, body)
                 return body
 
-            reason = self._reason(body)
-            message = (body.get("error") or {}).get("message", "")
+            reason = self._redact(self._reason(body))
+            message = self._redact(str((body.get("error") or {}).get("message", "")))
 
             if response.status_code in QUOTA_STATUSES and reason in QUOTA_REASONS:
                 budget = "search" if endpoint == SEARCH_ENDPOINT else "units"
@@ -247,12 +282,14 @@ class YouTubeClient:
             "commentThreads",
             {
                 "part": "snippet",
+                "fields": COMMENT_THREADS_FIELDS,
                 "videoId": video_id,
                 "maxResults": max_results,
                 "order": order,
                 "pageToken": page_token,
             },
             reserve=reserve,
+            cache=False,
         )
 
     def playlist_items(self, playlist_id: str, page_token: str | None = None) -> dict:

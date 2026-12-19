@@ -217,6 +217,69 @@ class TestRawCache:
         assert row.endpoint == "videos"
         assert row.status_code == 200
 
+    @responses.activate
+    def test_comment_threads_is_not_cached_and_requests_minimal_fields(
+        self, client: YouTubeClient, session: object
+    ) -> None:
+        stub("commentThreads", {"items": []})
+        client.comment_threads(video_id="v1")
+
+        rows = list(session.scalars(select(RawResponse)))  # type: ignore[attr-defined]
+        assert rows == []
+        assert "fields=" in responses.calls[0].request.url
+        assert "nextPageToken" in responses.calls[0].request.url
+        assert "publishedAt" in responses.calls[0].request.url
+
+
+class TestSafetyAndBudgetEdgeCases:
+    @responses.activate
+    def test_network_error_never_leaks_the_key(
+        self, client: YouTubeClient, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        import logging
+
+        import requests
+
+        caplog.set_level(logging.DEBUG, logger="ytcollector")
+        responses.add(
+            responses.GET,
+            f"{API_ROOT}/videos",
+            body=requests.ConnectionError(f"Failed GET {API_ROOT}/videos?key={KEY}"),
+        )
+
+        with pytest.raises(ApiError) as caught:
+            client.videos(ids=["x"])
+
+        assert KEY not in str(caught.value)
+        assert KEY not in repr(caught.value)
+        assert KEY not in caplog.text
+
+    @responses.activate
+    def test_retry_checks_remaining_budget_before_sending(
+        self, client: YouTubeClient, tracker: QuotaTracker
+    ) -> None:
+        tracker.record_units(9_999)
+        stub("videos", {"error": {}}, status=503)
+        stub("videos", {"items": []})
+
+        with pytest.raises(QuotaExhausted):
+            client.videos(ids=["x"])
+
+        assert len(responses.calls) == 1
+
+    @responses.activate
+    def test_non_json_200_raises_api_error(self, client: YouTubeClient) -> None:
+        responses.add(
+            responses.GET,
+            f"{API_ROOT}/videos",
+            body="<html>not json</html>",
+            status=200,
+            content_type="text/html",
+        )
+        with pytest.raises(ApiError) as caught:
+            client.videos(ids=["x"])
+        assert caught.value.reason == "invalidJson"
+
 
 class TestQuotaRefusedAs429:
     """Observed in production: the daily search quota comes back as 429.
