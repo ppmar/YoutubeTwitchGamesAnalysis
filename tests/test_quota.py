@@ -126,3 +126,31 @@ class TestApiSaysExhausted:
         tracker.mark_exhausted("search", now=day_one)
         assert not tracker.can_search(now=day_one)
         assert tracker.can_search(now=datetime(2026, 1, 16, 9, 0, tzinfo=UTC))
+
+    def test_records_local_counts_at_exhaustion_once(self, tracker: QuotaTracker) -> None:
+        from ytcollector.quota import exhaustion_warnings
+
+        limits = QuotaLimits(search_calls_per_day=100, units_per_day=10_000, safety_margin=0.05)
+        tracker = QuotaTracker(tracker.session, limits)
+        tracker.record_units(6_655)
+        tracker.mark_exhausted("units")
+        tracker.record_units(50)
+        tracker.mark_exhausted("units")
+
+        snap = tracker.peek()
+        assert snap["units_at_exhaustion"] == 6_655
+        assert tracker.summary()["units_at_exhaustion"] == 6_655
+        warnings = exhaustion_warnings(snap, limits)
+        assert len(warnings) == 1
+        assert "6655" in warnings[0]
+        assert "9500" in warnings[0]
+
+    def test_no_warning_when_exhausted_at_or_above_limit(self, tracker: QuotaTracker) -> None:
+        from ytcollector.quota import exhaustion_warnings
+
+        limits = QuotaLimits(search_calls_per_day=100, units_per_day=10_000, safety_margin=0.05)
+        tracker = QuotaTracker(tracker.session, limits)
+        tracker.record_search_call(pages=95)
+        tracker.mark_exhausted("search")
+
+        assert exhaustion_warnings(tracker.peek(), limits) == []

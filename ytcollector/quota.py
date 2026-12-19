@@ -152,8 +152,12 @@ class QuotaTracker:
         row = self.ledger(now=now)
         if budget == "search":
             row.search_exhausted = True
+            if row.search_at_exhaustion is None:
+                row.search_at_exhaustion = row.search_calls
         else:
             row.units_exhausted = True
+            if row.units_at_exhaustion is None:
+                row.units_at_exhaustion = row.units
         row.updated_at = utcnow()
         self.session.flush()
 
@@ -165,6 +169,8 @@ class QuotaTracker:
         units = row.units if row is not None else 0
         search_exhausted = bool(row.search_exhausted) if row is not None else False
         units_exhausted = bool(row.units_exhausted) if row is not None else False
+        search_at_exhaustion = row.search_at_exhaustion if row is not None else None
+        units_at_exhaustion = row.units_at_exhaustion if row is not None else None
         return {
             "quota_date": day,
             "search_calls": search_calls,
@@ -175,6 +181,8 @@ class QuotaTracker:
             "units_remaining": 0 if units_exhausted else max(0, self.limits.usable_units - units),
             "search_exhausted": search_exhausted,
             "units_exhausted": units_exhausted,
+            "search_at_exhaustion": search_at_exhaustion,
+            "units_at_exhaustion": units_at_exhaustion,
         }
 
     def summary(self, now: datetime | None = None) -> dict[str, Any]:
@@ -187,4 +195,32 @@ class QuotaTracker:
             "units_remaining": self.remaining_units(now=now),
             "search_exhausted": row.search_exhausted,
             "units_exhausted": row.units_exhausted,
+            "search_at_exhaustion": row.search_at_exhaustion,
+            "units_at_exhaustion": row.units_at_exhaustion,
         }
+
+
+def exhaustion_warnings(quota: dict[str, Any], limits: QuotaLimits) -> list[str]:
+    """Explain when the API stopped the day earlier than our local counter."""
+    warnings: list[str] = []
+    search_used = quota.get("search_at_exhaustion")
+    if (
+        quota.get("search_exhausted")
+        and search_used is not None
+        and search_used < limits.usable_search_calls
+    ):
+        warnings.append(
+            f"quota de recherche épuisé par l'API à {search_used} appels comptés "
+            f"sur {limits.usable_search_calls} : cette clé sert probablement ailleurs"
+        )
+    units_used = quota.get("units_at_exhaustion")
+    if (
+        quota.get("units_exhausted")
+        and units_used is not None
+        and units_used < limits.usable_units
+    ):
+        warnings.append(
+            f"quota d'unités épuisé par l'API à {units_used} unités comptées "
+            f"sur {limits.usable_units} : cette clé sert probablement ailleurs"
+        )
+    return warnings

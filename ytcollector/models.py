@@ -94,6 +94,8 @@ class QuotaLedger(Base):
     # Set when the API itself says the budget is gone, before our own counter does.
     search_exhausted: Mapped[bool] = mapped_column(Boolean, default=False)
     units_exhausted: Mapped[bool] = mapped_column(Boolean, default=False)
+    search_at_exhaustion: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    units_at_exhaustion: Mapped[int | None] = mapped_column(Integer, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     def __repr__(self) -> str:
@@ -184,6 +186,7 @@ class GameVideo(Base):
     """Link between a game and a video, with where it was found."""
 
     __tablename__ = "game_videos"
+    __table_args__ = (Index("ix_game_videos_video_id", "video_id"),)
 
     study: Mapped[str] = mapped_column(String(64), primary_key=True)
     game_id: Mapped[str] = mapped_column(String(128), primary_key=True)
@@ -363,3 +366,22 @@ class VideoCommentState(Base):
             f"<VideoCommentState {self.video_id} stored={self.n_stored} "
             f"complete={self.complete} truncated={self.truncated}>"
         )
+
+
+class VideoCommentDay(Base):
+    """Daily aggregated comment counts per video (SPEC_CALIBRATION C2, SPEC_FIXES F8).
+
+    Replaces retaining millions of individual comment rows once a video's history
+    has finished collecting, shrinking storage while keeping daily resolution.
+    """
+
+    __tablename__ = "video_comment_days"
+
+    video_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    day: Mapped[str] = mapped_column(String(10), primary_key=True)
+    n_comments: Mapped[int] = mapped_column(Integer, default=0)
+    likes_sum: Mapped[int] = mapped_column(BigInteger, default=0)
+    replies_sum: Mapped[int] = mapped_column(BigInteger, default=0)
+
+    def __repr__(self) -> str:
+        return f"<VideoCommentDay {self.video_id} {self.day} n={self.n_comments}>"
