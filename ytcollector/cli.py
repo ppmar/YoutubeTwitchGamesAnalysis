@@ -468,14 +468,14 @@ def status(study: Study = DEFAULT_STUDY) -> None:
     from sqlalchemy import func, select
 
     from ytcollector.config import load_settings
-    from ytcollector.db import session_scope
+    from ytcollector.db import readonly_session_scope
     from ytcollector.models import Game
-    from ytcollector.quota import QuotaLimits, QuotaTracker
+    from ytcollector.quota import QuotaLimits, QuotaTracker, exhaustion_warnings
     from ytcollector.tasks import TaskQueue
 
     limits = QuotaLimits.from_settings(load_settings())
-    with session_scope() as session:
-        quota = QuotaTracker(session, limits).summary()
+    with readonly_session_scope() as session:
+        quota = QuotaTracker(session, limits).peek()
         games = session.scalar(
             select(func.count()).select_from(Game).where(Game.study == study, Game.enabled)
         )
@@ -485,14 +485,17 @@ def status(study: Study = DEFAULT_STUDY) -> None:
     typer.echo(f"study: {study}  enabled games: {games or 0}")
     typer.echo(
         f"quota {quota['quota_date']} (Pacific): "
-        f"search {quota['search_remaining']} left of {quota['search_calls'] + quota['search_remaining']}, "
-        f"units {quota['units_remaining']} left"
+        f"search {quota['search_remaining']} left of {limits.usable_search_calls}, "
+        f"units {quota['units_remaining']} left of {limits.usable_units}"
     )
+    for warning in exhaustion_warnings(quota, limits):
+        typer.echo(f"warning: {warning}", err=True)
     for kind, counts in stages.items():
         if any(counts.values()):
+            skipped = f"  skipped {counts['skipped']:>5}" if counts.get("skipped") else ""
             typer.echo(
                 f"  {kind:<14} pending {counts['pending']:>5}  running {counts['running']:>3}"
-                f"  done {counts['done']:>6}  failed {counts['failed']:>4}"
+                f"  done {counts['done']:>6}  failed {counts['failed']:>4}{skipped}"
             )
 
 

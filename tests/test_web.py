@@ -310,3 +310,72 @@ class TestCoverageAndLiveness:
 
         text = Path("Dockerfile").read_text(encoding="utf-8")
         assert 'if [ \\"${YTC_ROLE:-daily}\\" = \\"serve\\" ]; then exec ytc serve;' in text
+
+    def test_comments_count_stays_accurate_after_compaction(self, client: TestClient) -> None:
+        from ytcollector.models import Comment, GameVideo, VideoCommentState, VideoSnapshot
+        from ytcollector.stages import comments as comments_stage
+
+        engine = create_engine(os.environ["DATABASE_URL"], future=True)
+        now = datetime.now(UTC)
+        with sessionmaker(bind=engine, future=True)() as session:
+            session.add(GameVideo(
+                study="battle_royale", game_id="fortnite", video_id="vc1",
+                period_start="2020-01-01", source="search", title_match=True,
+            ))
+            session.add(VideoSnapshot(
+                video_id="vc1", collected_at=now, channel_id="UC1",
+                published_at=now, view_count=9_000, comment_count=50,
+            ))
+            session.add(VideoCommentState(
+                video_id="vc1", complete=True, truncated=False, disabled=False, n_stored=3,
+            ))
+            for idx in range(3):
+                session.add(Comment(
+                    video_id="vc1", comment_id_hash=f"hh-{idx}", comment_published_at=now
+                ))
+            session.commit()
+            comments_stage.compact_completed_videos(session)
+
+        web.clear_state_cache()
+        state = client.get("/api/state").json()
+        assert state["counts"]["comments"] == 3
+        assert state["counts"]["sampleForComments"] == 1
+        assert state["counts"]["sampleComplete"] == 1
+        # vc1 has 9000 views, fixture v1 has 1000 views -> 9000 / 10000 = 0.9.
+        assert state["counts"]["viewCoverage"] == pytest.approx(0.9)
+
+    def test_quota_warning_is_exposed_when_exhausted_early(self, client: TestClient) -> None:
+        from ytcollector.models import QuotaLedger
+        from ytcollector.quota import pacific_date
+
+        engine = create_engine(os.environ["DATABASE_URL"], future=True)
+        with sessionmaker(bind=engine, future=True)() as session:
+            session.add(QuotaLedger(
+                quota_date=pacific_date(), search_calls=10, units=6_655,
+                units_exhausted=True, units_at_exhaustion=6_655,
+            ))
+            session.commit()
+
+        web.clear_state_cache()
+        state = client.get("/api/state").json()
+        assert state["quota"]["warnings"]
+        assert "6655" in state["quota"]["warnings"][0]
+
+    def test_optional_basic_auth(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import base64
+
+        monkeypatch.setenv("YTC_WEB_USER", "team")
+        monkeypatch.setenv("YTC_WEB_PASSWORD", "s3cr3t")
+        web.clear_state_cache()
+
+        assert client.get("/healthz").status_code == 200
+        assert client.get("/healthz/collector").status_code == 200
+        assert client.get("/").status_code == 401
+        assert client.get("/export/games.csv").status_code == 401
+
+        token = base64.b64encode(b"team:s3cr3t").decode("ascii")
+        headers = {"Authorization": f"Basic {token}"}
+        assert client.get("/", headers=headers).status_code == 200
+        assert client.get("/export/games.csv", headers=headers).status_code == 200

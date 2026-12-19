@@ -125,6 +125,11 @@
 
     $("[data-days]").textContent = n(p.daysRemaining);
     $("[data-search-left]").textContent = n(q.search_remaining);
+    var unitsLeft = $("[data-units-left]");
+    if (unitsLeft) {
+      unitsLeft.replaceChildren(document.createTextNode(n(q.units_remaining)),
+        el("small", null, " / " + n(q.unitsPerDay)));
+    }
 
     $("[data-c-games]").textContent = n(c.games);
     $("[data-c-games-note]").textContent = "sur " + n(c.gamesTotal) + " entrées de l'étude";
@@ -135,10 +140,11 @@
     $("[data-c-channels]").textContent = n(c.channels);
     $("[data-c-comments]").textContent = n(c.comments);
     $("[data-c-withc]").textContent = n(c.videosWithComments);
+    var viewPct = ((c.viewCoverage || 0) * 100).toFixed(1).replace(".", ",");
     $("[data-c-coverage]").textContent = c.eligibleForComments
-      ? "sur " + n(c.eligibleForComments) + " éligibles ("
-        + (100 * c.videosWithComments / c.eligibleForComments).toFixed(1).replace(".", ",")
-        + " %) — c'est cette part qui décide de la fiabilité du score"
+      ? "sur " + n(c.sampleForComments || 0) + " dans l'échantillon ("
+        + n(c.eligibleForComments) + " éligibles) · couverture en vues : "
+        + viewPct + " %"
       : "aucune vidéo éligible pour l'instant";
     $("[data-roster-on]").textContent = n(c.games);
   }

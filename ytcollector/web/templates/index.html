@@ -49,8 +49,12 @@
         <div><dt>Tranches collectées</dt><dd data-done>{{ state.progress.done | fr }}<small> / {{ state.progress.totalSlices | fr }}</small></dd></div>
         <div><dt>Jours restants</dt><dd data-days>{{ state.progress.daysRemaining | fr }}</dd></div>
         <div><dt>Appels restants aujourd'hui</dt><dd data-search-left>{{ state.quota.search_remaining | fr }}</dd></div>
+        <div><dt>Unités restantes aujourd'hui</dt><dd data-units-left>{{ state.quota.units_remaining | fr }}<small> / {{ state.quota.unitsPerDay | fr }}</small></dd></div>
         <div><dt>Remise à zéro dans</dt><dd data-reset>{{ state.quota.resetsInLabel }}<small> heure du Pacifique</small></dd></div>
       </dl>
+      {% if state.quota.warnings %}
+      <p class="note" data-quota-warning>{% for warning in state.quota.warnings %}{{ warning }}{% if not loop.last %} · {% endif %}{% endfor %}</p>
+      {% endif %}
     </section>
 
     <section class="band" aria-labelledby="h-corpus">
@@ -61,7 +65,7 @@
           <tr><th scope="row">Vidéos découvertes</th><td data-c-videos>{{ state.counts.videos | fr }}</td><td class="hint" data-c-matched>{% if state.counts.videos %}{{ state.counts.matched | fr }} citent le jeu dans leur titre, tags ou description{% else %}aucune recherche lancée{% endif %}</td></tr>
           <tr><th scope="row">Chaînes</th><td data-c-channels>{{ state.counts.channels | fr }}</td><td class="hint">éditrices des vidéos trouvées</td></tr>
           <tr><th scope="row">Commentaires datés</th><td data-c-comments>{{ state.counts.comments | fr }}</td><td class="hint">horodatage seul, ni auteur ni texte</td></tr>
-          <tr><th scope="row">Vidéos avec historique complet</th><td data-c-withc>{{ state.counts.videosWithComments | fr }}</td><td class="hint" data-c-coverage>sur {{ state.counts.eligibleForComments | fr }} éligibles — c'est cette part qui décide de la fiabilité du score</td></tr>
+          <tr><th scope="row">Vidéos avec historique complet</th><td data-c-withc>{{ state.counts.videosWithComments | fr }}</td><td class="hint" data-c-coverage>sur {{ state.counts.sampleForComments | fr }} dans l'échantillon ({{ state.counts.eligibleForComments | fr }} éligibles) · couverture en vues : {{ '%.1f'|format((state.counts.viewCoverage or 0) * 100)|replace('.', ',') }} %</td></tr>
         </tbody>
       </table>
     </section>

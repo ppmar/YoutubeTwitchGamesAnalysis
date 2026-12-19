@@ -7,8 +7,10 @@ YouTube API, so it cannot spend quota.
 
 from __future__ import annotations
 
+import base64
 import io
 import os
+import secrets
 import threading
 import time
 from datetime import UTC, datetime, timedelta
@@ -34,11 +36,13 @@ from ytcollector.models import (
     GameMonth,
     GameVideo,
     QuotaLedger,
+    VideoCommentDay,
     VideoCommentState,
     VideoSnapshot,
 )
 from ytcollector.planning import day_estimate
-from ytcollector.quota import PACIFIC, QuotaLimits, QuotaTracker
+from ytcollector.quota import PACIFIC, QuotaLimits, QuotaTracker, exhaustion_warnings
+from ytcollector.stages import comments as comments_stage
 from ytcollector.stages import search as search_stage
 from ytcollector.tasks import TaskQueue
 from ytcollector.web import matrix_view
@@ -85,6 +89,40 @@ def get_cached_state(study: str) -> dict[str, Any]:
 app = FastAPI(title="Collecteur Procom", docs_url=None, redoc_url=None)
 app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
 templates = Jinja2Templates(directory=str(HERE / "templates"))
+
+_PUBLIC_PATHS = {"/healthz", "/healthz/collector"}
+
+
+@app.middleware("http")
+async def optional_basic_auth(request: Request, call_next: Any) -> Any:
+    """Enforce HTTP Basic auth when both YTC_WEB_USER and YTC_WEB_PASSWORD are set."""
+    expected_user = os.environ.get("YTC_WEB_USER", "")
+    expected_pass = os.environ.get("YTC_WEB_PASSWORD", "")
+    if not (expected_user and expected_pass) or request.url.path in _PUBLIC_PATHS:
+        return await call_next(request)
+
+    header = request.headers.get("authorization", "")
+    scheme, _, token = header.partition(" ")
+    if scheme.lower() == "basic" and token:
+        try:
+            decoded = base64.b64decode(token).decode("utf-8")
+            given_user, sep, given_pass = decoded.partition(":")
+        except (ValueError, UnicodeDecodeError):
+            sep = ""
+            given_user = ""
+            given_pass = ""
+        if (
+            sep
+            and secrets.compare_digest(given_user.encode("utf-8"), expected_user.encode("utf-8"))
+            and secrets.compare_digest(given_pass.encode("utf-8"), expected_pass.encode("utf-8"))
+        ):
+            return await call_next(request)
+
+    return JSONResponse(
+        status_code=401,
+        content={"detail": "authentication required"},
+        headers={"WWW-Authenticate": 'Basic realm="Procom"'},
+    )
 
 
 @lru_cache(maxsize=1)
@@ -310,6 +348,28 @@ def collect_state(session: Session, study: str) -> dict[str, Any]:
     hours_left, minutes_left = divmod(int((reset - now).total_seconds()) // 60, 60)
 
     min_comments = int(settings.get("comments", {}).get("min_comments", 30))
+    max_threads = int(settings.get("comments", {}).get("max_threads_per_video", 50_000))
+    top_n_per_slice = int(settings.get("comments", {}).get("top_n_per_slice", 10))
+    coverage = comments_stage.coverage_stats(
+        session,
+        study,
+        min_comments=min_comments,
+        max_comments=max_threads,
+        top_n_per_slice=top_n_per_slice,
+    )
+    rolled_comments = int(
+        session.scalar(select(func.coalesce(func.sum(VideoCommentDay.n_comments), 0))) or 0
+    )
+    unrolled_comments = int(
+        session.scalar(
+            select(func.count())
+            .select_from(Comment)
+            .where(Comment.video_id.notin_(select(VideoCommentDay.video_id).distinct()))
+        )
+        or 0
+    )
+    comments_total = rolled_comments + unrolled_comments
+    quota_warnings = exhaustion_warnings(quota, limits)
     matched_videos_sq = (
         select(GameVideo.video_id)
         .where(GameVideo.study == study, GameVideo.title_match.is_(True))
@@ -425,6 +485,7 @@ def collect_state(session: Session, study: str) -> dict[str, Any]:
             **quota,
             "searchPerDay": limits.usable_search_calls,
             "unitsPerDay": limits.usable_units,
+            "warnings": quota_warnings,
             "resetsAt": reset.isoformat(),
             "resetsInLabel": f"{hours_left} h {minutes_left:02d}",
         },
@@ -450,13 +511,18 @@ def collect_state(session: Session, study: str) -> dict[str, Any]:
             "channels": int(
                 session.scalar(select(func.count(func.distinct(ChannelSnapshot.channel_id)))) or 0
             ),
-            "comments": _scalar(session, Comment.__table__),
+            "comments": comments_total,
             # Only complete, non-truncated histories qualify for method A.
             "videosWithComments": complete_videos,
             "videosPartial": partial_videos,
             "videosTruncated": truncated_videos,
             "videosDisabled": disabled_videos,
             "eligibleForComments": eligible_for_comments,
+            "sampleForComments": coverage["sampleVideos"],
+            "sampleComplete": coverage["sampleComplete"],
+            "viewsTotal": coverage["viewsTotal"],
+            "viewsComplete": coverage["viewsComplete"],
+            "viewCoverage": coverage["viewCoverage"],
         },
         "games": [
             {
@@ -472,6 +538,7 @@ def collect_state(session: Session, study: str) -> dict[str, Any]:
                 "hours": g.hours_watched_total,
                 "slices": slices_by_game.get(g.game_id, 0),
                 "validFrom": g.valid_from,
+                "viewCoverage": coverage["byGame"].get(g.game_id, {}).get("viewCoverage", 0.0),
             }
             for g in sorted(roster, key=lambda g: -(g.hours_watched_total or 0))
         ],
