@@ -250,3 +250,69 @@ class TestDeploySafety:
             result = CliRunner().invoke(app, ["daily", "--study", "battle_royale"])
             assert len(mocked.calls) == 0
         assert "YTC_DRY_RUN is set" in result.output
+
+
+class TestStorageGuard:
+    @responses.activate
+    def test_skips_comments_when_database_size_reaches_limit(
+        self,
+        seeded: object,
+        client: YouTubeClient,
+        study: StudyConfig,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        for _ in range(2):
+            responses.add(responses.GET, f"{API_ROOT}/search", json={
+                "pageInfo": {"totalResults": 1},
+                "items": [{"id": {"videoId": "v1"}}],
+            })
+        responses.add(responses.GET, f"{API_ROOT}/videos", json={"items": [{
+            "id": "v1",
+            "snippet": {"channelId": "UC1", "title": "Apex gameplay",
+                        "description": "apex", "publishedAt": "2020-01-15T00:00:00Z"},
+            "contentDetails": {"duration": "PT10M"},
+            "statistics": {"viewCount": "1000", "commentCount": "100"},
+        }]})
+        responses.add(responses.GET, f"{API_ROOT}/channels", json={"items": [{
+            "id": "UC1", "snippet": {"title": "C"}, "statistics": {"subscriberCount": "10"},
+        }]})
+        monkeypatch.setattr(daily_module, "database_size_bytes", lambda _session: 5_000_000_000)
+        settings = {**SETTINGS, "storage": {"max_db_bytes": 4_000_000_000}}
+
+        summary = daily_module.run(seeded, client, study, settings)  # type: ignore[arg-type]
+
+        assert summary.search_slices == 2
+        assert summary.videos == 1
+        assert summary.channels == 1
+        assert summary.comments == 0
+        assert not any("commentThreads" in call.request.url for call in responses.calls)
+
+    @responses.activate
+    def test_skips_comments_when_env_flag_is_set(
+        self,
+        seeded: object,
+        client: YouTubeClient,
+        study: StudyConfig,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("YTC_SKIP_COMMENTS", "1")
+        for _ in range(2):
+            responses.add(responses.GET, f"{API_ROOT}/search", json={
+                "pageInfo": {"totalResults": 1},
+                "items": [{"id": {"videoId": "v1"}}],
+            })
+        responses.add(responses.GET, f"{API_ROOT}/videos", json={"items": [{
+            "id": "v1",
+            "snippet": {"channelId": "UC1", "title": "Apex gameplay",
+                        "description": "apex", "publishedAt": "2020-01-15T00:00:00Z"},
+            "contentDetails": {"duration": "PT10M"},
+            "statistics": {"viewCount": "1000", "commentCount": "100"},
+        }]})
+        responses.add(responses.GET, f"{API_ROOT}/channels", json={"items": [{
+            "id": "UC1", "snippet": {"title": "C"}, "statistics": {"subscriberCount": "10"},
+        }]})
+
+        summary = daily_module.run(seeded, client, study, SETTINGS)  # type: ignore[arg-type]
+
+        assert summary.comments == 0
+        assert not any("commentThreads" in call.request.url for call in responses.calls)

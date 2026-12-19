@@ -51,3 +51,7 @@ http:
   timeout_seconds: 30
   max_retries: 5
   backoff_factor: 2.0
+
+storage:
+  # Skip comment collection once the PostgreSQL database reaches this size.
+  max_db_bytes: 4000000000

@@ -14,11 +14,12 @@ matter more than what it collects:
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from ytcollector import attention as attention_module
@@ -66,6 +67,14 @@ class DailySummary:
             f"attention={self.attention_rows} "
             f"slices_remaining={self.slices_remaining} days_remaining={self.days_remaining}"
         )
+
+
+def database_size_bytes(session: Session) -> int | None:
+    """Return PostgreSQL database size in bytes, or None on other dialects."""
+    if session.get_bind().dialect.name != "postgresql":
+        return None
+    value = session.execute(text("SELECT pg_database_size(current_database())")).scalar_one()
+    return int(value)
 
 
 def videos_due_for_refresh(
@@ -145,20 +154,33 @@ def run(
         after_days = int(settings.get("refresh", {}).get("after_days", REFRESH_AFTER_DAYS))
         due = videos_due_for_refresh(session, name, after_days=after_days)
         if due:
+            logger.info("refreshing %d due video(s)", len(due))
             summary.refreshed = videos_stage.run(
                 session, client, name, video_ids=due
             ).items
 
-    # Step 4 - comments, down to the unit reserve.
-    summary.comments = comments_stage.run(
-        session, client, name,
-        min_comments=int(settings.get("comments", {}).get("min_comments", 30)),
-        max_threads_per_video=int(
-            settings.get("comments", {}).get("max_threads_per_video", 50_000)
-        ),
-        reserve=int(settings.get("quota", {}).get("units_reserve", 1_000)),
-        dry_run=dry_run,
-    ).items
+    # Step 4 - comments, down to the unit reserve, guarded by disk budget.
+    skip_comments = os.environ.get("YTC_SKIP_COMMENTS", "").lower() in {"1", "true", "yes"}
+    max_db_bytes = int(settings.get("storage", {}).get("max_db_bytes", 0))
+    db_bytes = None if dry_run or skip_comments or max_db_bytes <= 0 else database_size_bytes(session)
+    if not dry_run and skip_comments:
+        logger.warning("skipping comments stage: YTC_SKIP_COMMENTS is set")
+    elif not dry_run and max_db_bytes > 0 and db_bytes is not None and db_bytes >= max_db_bytes:
+        logger.warning(
+            "skipping comments stage: database size %d bytes reached limit %d bytes",
+            db_bytes,
+            max_db_bytes,
+        )
+    else:
+        summary.comments = comments_stage.run(
+            session, client, name,
+            min_comments=int(settings.get("comments", {}).get("min_comments", 30)),
+            max_threads_per_video=int(
+                settings.get("comments", {}).get("max_threads_per_video", 50_000)
+            ),
+            reserve=int(settings.get("quota", {}).get("units_reserve", 1_000)),
+            dry_run=dry_run,
+        ).items
 
     # Rebuild, which needs no network at all.
     summary.game_months = tables.build(session, name)["yt_game_month"]
