@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -24,11 +25,11 @@ from sqlalchemy import func, insert, select
 from sqlalchemy.orm import Session
 
 from ytcollector.client import ApiError, QuotaExceededError, YouTubeClient
-from ytcollector.models import Comment, GameVideo, VideoCommentState, VideoSnapshot
+from ytcollector.models import Comment, GameVideo, Task, VideoCommentState, VideoSnapshot
 from ytcollector.quota import QuotaExhausted
 from ytcollector.stages.search import StageResult
 from ytcollector.stages.videos import _parse_time
-from ytcollector.tasks import TaskQueue
+from ytcollector.tasks import PENDING, TaskQueue
 
 logger = logging.getLogger("ytcollector.comments")
 
@@ -42,33 +43,45 @@ def hash_comment_id(comment_id: str) -> str:
 
 
 def eligible_videos(
-    session: Session, study: str, min_comments: int = 30
+    session: Session,
+    study: str,
+    min_comments: int = 30,
+    max_comments: int | None = None,
 ) -> list[tuple[str, str, int]]:
     """Videos worth collecting, as ``(game_id, video_id, view_count)``.
 
     Only matched videos with enough comments for the distribution to mean
-    anything. Ordered by views inside each game, then interleaved across games so
-    no single game eats the whole budget.
+    anything, and not already finished, truncated or disabled. Ordered by views
+    inside each game, then interleaved across games so no single game eats the
+    whole budget.
     """
     newest = (
         select(VideoSnapshot.video_id, func.max(VideoSnapshot.collected_at).label("collected_at"))
         .group_by(VideoSnapshot.video_id)
         .subquery()
     )
+    filters = [
+        VideoSnapshot.collected_at == newest.c.collected_at,
+        GameVideo.study == study,
+        GameVideo.title_match.is_(True),
+        VideoSnapshot.comment_count >= min_comments,
+        # Collection state lives on the video, never on a snapshot.
+        VideoSnapshot.video_id.notin_(
+            select(VideoCommentState.video_id).where(
+                VideoCommentState.disabled.is_(True)
+                | VideoCommentState.truncated.is_(True)
+                | VideoCommentState.complete.is_(True)
+            )
+        ),
+    ]
+    if max_comments is not None:
+        filters.append(VideoSnapshot.comment_count <= max_comments)
+
     rows = session.execute(
         select(GameVideo.game_id, VideoSnapshot.video_id, VideoSnapshot.view_count)
         .join(newest, VideoSnapshot.video_id == newest.c.video_id)
         .join(GameVideo, GameVideo.video_id == VideoSnapshot.video_id)
-        .where(
-            VideoSnapshot.collected_at == newest.c.collected_at,
-            GameVideo.study == study,
-            GameVideo.title_match.is_(True),
-            VideoSnapshot.comment_count >= min_comments,
-            # Collection state lives on the video, never on a snapshot.
-            VideoSnapshot.video_id.notin_(
-                select(VideoCommentState.video_id).where(VideoCommentState.disabled.is_(True))
-            ),
-        )
+        .where(*filters)
         .distinct()
     ).all()
 
@@ -91,17 +104,31 @@ def eligible_videos(
 
 
 def enqueue(queue: TaskQueue, videos: list[tuple[str, str, int]]) -> int:
-    created = 0
-    for priority, (game_id, video_id, views) in enumerate(videos):
-        before = queue.count(KIND)
-        queue.enqueue(
-            KIND,
-            f"video:{video_id}",
-            payload={"game_id": game_id, "video_id": video_id, "view_count": views},
-            priority=priority,
+    existing = set(
+        queue.session.scalars(
+            select(Task.task_key).where(Task.study == queue.study, Task.kind == KIND)
         )
-        created += queue.count(KIND) - before
-    return created
+    )
+    new_tasks = []
+    for priority, (game_id, video_id, views) in enumerate(videos):
+        task_key = f"video:{video_id}"
+        if task_key in existing:
+            continue
+        existing.add(task_key)
+        new_tasks.append(
+            Task(
+                study=queue.study,
+                kind=KIND,
+                task_key=task_key,
+                payload={"game_id": game_id, "video_id": video_id, "view_count": views},
+                priority=priority,
+                status=PENDING,
+            )
+        )
+    if new_tasks:
+        queue.session.add_all(new_tasks)
+        queue.session.flush()
+    return len(new_tasks)
 
 
 def _store_page(session: Session, video_id: str, response: dict) -> int:
@@ -209,6 +236,8 @@ def collect_video(
     page_token: str | None = None,
     max_threads: int = 50_000,
     reserve: int = 1_000,
+    start_page: int = 0,
+    on_page: Callable[[str | None], None] | None = None,
 ) -> tuple[int, str | None, str]:
     """Walk a video's comment pages.
 
@@ -217,25 +246,34 @@ def collect_video(
     """
     stored = 0
     pages = max_threads // PAGE_SIZE
+    remaining_pages = max(0, pages - start_page)
+    if remaining_pages == 0:
+        mark_state(session, video_id, truncated=True, stored=0)
+        return 0, page_token, "truncated"
 
-    for _ in range(pages):
+    for _ in range(remaining_pages):
         try:
             response = client.comment_threads(
                 video_id=video_id, page_token=page_token, max_results=PAGE_SIZE, reserve=reserve
             )
+        except QuotaExceededError:
+            raise
         except ApiError as exc:
-            if exc.status == 403:
+            if exc.status == 403 and exc.reason == "commentsDisabled":
                 # Comments are off for this video: flag it and move on.
                 mark_state(session, video_id, disabled=True)
                 return stored, None, "disabled"
             raise
 
         stored += _store_page(session, video_id, response)
-        # Commit each page so a long video does not hold one huge transaction.
+        page_token = response.get("nextPageToken")
+        if on_page is not None:
+            on_page(page_token)
+        # Commit each page so a long video does not hold one huge transaction and
+        # keeps the resume cursor durable if the next page hits quota.
         # No expunge: the page is bulk-inserted at Core level and creates no ORM
         # objects, while expunging would detach the Task this loop still holds.
         session.commit()
-        page_token = response.get("nextPageToken")
         if not page_token:
             mark_state(session, video_id, complete=True, stored=stored)
             return stored, None, "complete"
@@ -258,7 +296,9 @@ def run(
     dry_run: bool = False,
 ) -> StageResult:
     queue = TaskQueue(session, study)
-    videos = eligible_videos(session, study, min_comments)
+    videos = eligible_videos(
+        session, study, min_comments, max_comments=max_threads_per_video
+    )
     if games:
         videos = [v for v in videos if v[0] in set(games)]
     enqueue(queue, videos)
@@ -280,10 +320,24 @@ def run(
             break
 
         video_id = task.payload["video_id"]
+        start_page = int((task.payload or {}).get("pages_fetched", 0))
+
+        def _on_page(next_token: str | None, _task: Task = task) -> None:
+            payload = dict(_task.payload or {})
+            payload["pages_fetched"] = int(payload.get("pages_fetched", 0)) + 1
+            _task.payload = payload
+            _task.cursor = next_token
+
         try:
             stored, token, outcome = collect_video(
-                session, client, video_id, page_token=task.cursor,
-                max_threads=max_threads_per_video, reserve=reserve,
+                session,
+                client,
+                video_id,
+                page_token=task.cursor,
+                max_threads=max_threads_per_video,
+                reserve=reserve,
+                start_page=start_page,
+                on_page=_on_page,
             )
             result.items += stored
             result.processed += 1
@@ -292,10 +346,21 @@ def run(
             else:
                 queue.complete(task)
         except (QuotaExhausted, QuotaExceededError):
-            # Keep the page token: tomorrow resumes this video mid-way.
+            # Keep the latest committed page token: tomorrow resumes this video mid-way.
             queue.pause(task, cursor=task.cursor)
             result.stopped_on_quota = True
             break
+        except ApiError as exc:
+            if exc.status == 400 and exc.reason == "invalidPageToken" and task.cursor:
+                logger.warning("comments %s had stale page token; resetting cursor", video_id)
+                payload = dict(task.payload or {})
+                payload["pages_fetched"] = 0
+                task.payload = payload
+                queue.pause(task, cursor=None)
+            else:
+                queue.fail(task, str(exc))
+                result.errors += 1
+                logger.warning("comments %s failed: %s", video_id, exc)
         except Exception as exc:  # noqa: BLE001 - recorded, not swallowed
             queue.fail(task, str(exc))
             result.errors += 1

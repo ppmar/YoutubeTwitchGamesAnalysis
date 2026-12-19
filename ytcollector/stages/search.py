@@ -56,25 +56,38 @@ def plan(
 
 def enqueue(queue: TaskQueue, slices: list[Slice], pages_per_slice: int = 1) -> int:
     """Put the planned slices on the queue, skipping anything already finished."""
-    created = 0
-    for priority, item in enumerate(slices):
-        before = queue.count(KIND)
-        queue.enqueue(
-            KIND,
-            item.task_key,
-            payload={
-                "game_id": item.game_id,
-                "period_start": item.period_start,
-                "period_end": item.period_end,
-                "published_after": item.published_after,
-                "published_before": item.published_before,
-                "yt_query": item.yt_query,
-                "pages": pages_per_slice,
-            },
-            priority=priority,
+    existing = set(
+        queue.session.scalars(
+            select(Task.task_key).where(Task.study == queue.study, Task.kind == KIND)
         )
-        created += queue.count(KIND) - before
-    return created
+    )
+    new_tasks = []
+    for priority, item in enumerate(slices):
+        if item.task_key in existing:
+            continue
+        existing.add(item.task_key)
+        new_tasks.append(
+            Task(
+                study=queue.study,
+                kind=KIND,
+                task_key=item.task_key,
+                payload={
+                    "game_id": item.game_id,
+                    "period_start": item.period_start,
+                    "period_end": item.period_end,
+                    "published_after": item.published_after,
+                    "published_before": item.published_before,
+                    "yt_query": item.yt_query,
+                    "pages": pages_per_slice,
+                },
+                priority=priority,
+                status=PENDING,
+            )
+        )
+    if new_tasks:
+        queue.session.add_all(new_tasks)
+        queue.session.flush()
+    return len(new_tasks)
 
 
 def _store(
@@ -185,6 +198,8 @@ def run(
                 result.calls += 1
                 result.items += _store(session, study, payload, page, response, params)
                 page_token = response.get("nextPageToken")
+                task.cursor = page_token
+                session.commit()
                 if not page_token:
                     break
             queue.complete(task)

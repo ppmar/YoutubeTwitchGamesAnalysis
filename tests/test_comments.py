@@ -167,6 +167,23 @@ class TestEligibility:
         # No game may monopolise the budget.
         assert [v[1] for v in stage.eligible_videos(seeded, "s")] == ["a1", "p1", "a2"]  # type: ignore[arg-type]
 
+    def test_skips_videos_above_max_comments_cap(self, seeded: object) -> None:
+        add_video(seeded, "ok", comments=1_000)
+        add_video(seeded, "huge", comments=50_001)
+        seeded.commit()  # type: ignore[attr-defined]
+        assert [
+            v[1] for v in stage.eligible_videos(seeded, "s", max_comments=50_000)  # type: ignore[arg-type]
+        ] == ["ok"]
+
+    def test_skips_complete_and_truncated_videos(self, seeded: object) -> None:
+        add_video(seeded, "todo", comments=100)
+        add_video(seeded, "done", comments=100)
+        add_video(seeded, "trunc", comments=100)
+        stage.mark_state(seeded, "done", complete=True)  # type: ignore[arg-type]
+        stage.mark_state(seeded, "trunc", truncated=True)  # type: ignore[arg-type]
+        seeded.commit()  # type: ignore[attr-defined]
+        assert [v[1] for v in stage.eligible_videos(seeded, "s")] == ["todo"]  # type: ignore[arg-type]
+
 
 class TestPagination:
     @responses.activate
@@ -218,6 +235,60 @@ class TestPagination:
 
         assert "pageToken=RESUME_HERE" in responses.calls[0].request.url
 
+    @responses.activate
+    def test_quota_exhausted_mid_video_persists_cursor_for_next_run(
+        self, seeded: object, client: YouTubeClient, tracker: QuotaTracker
+    ) -> None:
+        add_video(seeded, "v1")
+        seeded.commit()  # type: ignore[attr-defined]
+        responses.add(responses.GET, f"{API_ROOT}/commentThreads",
+                      json=page([thread("c1", "2020-02-01T00:00:00Z")], "PAGE2"))
+        responses.add(responses.GET, f"{API_ROOT}/commentThreads", status=403, json={
+            "error": {"code": 403, "message": "quota",
+                      "errors": [{"reason": "quotaExceeded"}]}})
+
+        result = stage.run(seeded, client, "s", reserve=0)  # type: ignore[arg-type]
+
+        assert result.stopped_on_quota is True
+        task = TaskQueue(seeded, "s")._get(stage.KIND, "video:v1")  # type: ignore[arg-type]
+        assert task is not None
+        assert task.status == "pending"
+        assert task.cursor == "PAGE2"
+        assert task.payload["pages_fetched"] == 1
+        assert seeded.get(VideoCommentState, "v1") is None  # type: ignore[attr-defined]
+
+    @responses.activate
+    def test_cumulative_cap_holds_across_resumed_runs(
+        self, seeded: object, client: YouTubeClient
+    ) -> None:
+        add_video(seeded, "v1")
+        seeded.commit()  # type: ignore[attr-defined]
+        # Page 1 succeeds then hits quota; cap is 2 pages (200 threads).
+        responses.add(responses.GET, f"{API_ROOT}/commentThreads",
+                      json=page([thread("c1", "2020-02-01T00:00:00Z")], "PAGE2"))
+        responses.add(responses.GET, f"{API_ROOT}/commentThreads", status=403, json={
+            "error": {"code": 403, "message": "quota",
+                      "errors": [{"reason": "quotaExceeded"}]}})
+
+        stage.run(seeded, client, "s", max_threads_per_video=200, reserve=0)  # type: ignore[arg-type]
+
+        # Next day: quota reset, only 1 page remains before hitting cumulative cap.
+        from ytcollector.models import QuotaLedger
+        from ytcollector.quota import pacific_date
+
+        ledger = seeded.get(QuotaLedger, pacific_date())  # type: ignore[attr-defined]
+        ledger.units_exhausted = False
+        seeded.commit()  # type: ignore[attr-defined]
+        responses.add(responses.GET, f"{API_ROOT}/commentThreads",
+                      json=page([thread("c2", "2020-01-01T00:00:00Z")], "PAGE3"))
+
+        stage.run(seeded, client, "s", max_threads_per_video=200, reserve=0)  # type: ignore[arg-type]
+
+        state = seeded.get(VideoCommentState, "v1")  # type: ignore[attr-defined]
+        assert state.truncated is True
+        assert "pageToken=PAGE2" in responses.calls[2].request.url
+        assert len(responses.calls) == 3
+
 
 class TestFailureModes:
     @responses.activate
@@ -241,6 +312,40 @@ class TestFailureModes:
             st for st in seeded.scalars(select(VideoCommentState)) if st.disabled
         ]
         assert len(flagged) == 1
+
+    @responses.activate
+    def test_403_quota_exceeded_pauses_without_disabling(
+        self, seeded: object, client: YouTubeClient
+    ) -> None:
+        add_video(seeded, "v1")
+        seeded.commit()  # type: ignore[attr-defined]
+        responses.add(responses.GET, f"{API_ROOT}/commentThreads", status=403, json={
+            "error": {"code": 403, "message": "quota",
+                      "errors": [{"reason": "quotaExceeded"}]}})
+
+        result = stage.run(seeded, client, "s", reserve=0)  # type: ignore[arg-type]
+
+        assert result.stopped_on_quota is True
+        assert result.errors == 0
+        state = seeded.get(VideoCommentState, "v1")  # type: ignore[attr-defined]
+        assert state is None
+        assert TaskQueue(seeded, "s").count(stage.KIND, status="pending") == 1  # type: ignore[arg-type]
+
+    @responses.activate
+    def test_403_unrelated_reason_does_not_disable_video(
+        self, seeded: object, client: YouTubeClient
+    ) -> None:
+        add_video(seeded, "v1")
+        seeded.commit()  # type: ignore[attr-defined]
+        responses.add(responses.GET, f"{API_ROOT}/commentThreads", status=403, json={
+            "error": {"code": 403, "message": "forbidden",
+                      "errors": [{"reason": "forbidden"}]}})
+
+        result = stage.run(seeded, client, "s", reserve=0)  # type: ignore[arg-type]
+
+        assert result.errors == 5
+        assert seeded.get(VideoCommentState, "v1") is None  # type: ignore[attr-defined]
+        assert TaskQueue(seeded, "s").count(stage.KIND, status="failed") == 1  # type: ignore[arg-type]
 
     @responses.activate
     def test_the_unit_reserve_is_respected(
