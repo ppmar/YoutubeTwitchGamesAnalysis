@@ -162,12 +162,37 @@ def fit_once(matrix: Any, k: int, seed: int, params: NmfParams) -> tuple[Any, An
     return W, H, rel_error, int(model.n_iter_)
 
 
-def dominant(W: Any) -> Any:
-    """Each game's heaviest genre. A row with no weight at all is labelled -1."""
+def normalise(W: Any, H: Any) -> tuple[Any, Any]:
+    """Scale each row of ``H`` to peak at 1 and compensate ``W``.
+
+    ``W x H`` is unchanged; what changes is that the tag weights of two genres
+    can now be read side by side. It lives here, and ``select`` imports it, so
+    that the grid and the tables read a factorisation on the same scale.
+    """
     import numpy as np
 
-    labels = np.asarray(W).argmax(axis=1)
-    return np.where(np.asarray(W).sum(axis=1) > 0, labels, -1)
+    peaks = np.asarray(H).max(axis=1)
+    safe = np.where(peaks > 0, peaks, 1.0)
+    return np.asarray(W) * safe, np.asarray(H) / safe[:, None]
+
+
+def dominant(W: Any, H: Any | None = None) -> Any:
+    """Each game's heaviest genre. A row with no weight at all is labelled -1.
+
+    The split of a factorisation between ``W`` and ``H`` is arbitrary: a genre
+    whose tags weigh little in ``H`` carries large numbers in ``W`` for the same
+    product. Given ``H``, the pair is first put on the scale of ``normalise``,
+    which is the scale ``select`` derives memberships on, so the genre called
+    dominant here is the one the tables call dominant. Without ``H``, ``W`` is
+    read as it stands.
+    """
+    import numpy as np
+
+    if H is not None:
+        W, _ = normalise(W, H)
+    weights = np.asarray(W)
+    labels = weights.argmax(axis=1)
+    return np.where(weights.sum(axis=1) > 0, labels, -1)
 
 
 def _subsample(n_rows: int, fraction: float, seed: int) -> Any:
@@ -361,7 +386,7 @@ def fit_grid(
                     k=k, seed=seed, rel_error=rel_error, n_iter=n_iter,
                 )
             seed_fits.append(
-                Fit(k=k, seed=seed, kind="seed", labels=dominant(W),
+                Fit(k=k, seed=seed, kind="seed", labels=dominant(W, H),
                     rows=np.arange(n_rows), rel_error=rel_error, n_iter=n_iter,
                     path=path, components=H)
             )
@@ -372,8 +397,8 @@ def fit_grid(
         boot_fits: list[Fit] = []
         for index in range(n_bootstrap):
             rows = _subsample(n_rows, bootstrap_fraction, BOOTSTRAP_SEED + 1000 * k + index)
-            W, _, rel_error, n_iter = fit_once(matrix[rows], k, index, params)
-            fit = Fit(k=k, seed=index, kind="bootstrap", labels=dominant(W), rows=rows,
+            W, H, rel_error, n_iter = fit_once(matrix[rows], k, index, params)
+            fit = Fit(k=k, seed=index, kind="bootstrap", labels=dominant(W, H), rows=rows,
                       rel_error=rel_error, n_iter=n_iter)
             if fits_dir:
                 fit.path = fits_dir / f"k{k}_b{index}.npz"

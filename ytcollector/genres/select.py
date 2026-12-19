@@ -19,7 +19,11 @@ from pathlib import Path
 from typing import Any
 
 from ytcollector.genres.load import GenresConfig, GenresError, display
-from ytcollector.genres.nmf import FITS_DIR
+from ytcollector.genres.nmf import FITS_DIR, normalise
+
+# ``normalise`` is defined in ``nmf`` so that the grid's dominant labels and the
+# tables below read a factorisation on the same scale. It stays importable from
+# here, where its callers have always found it.
 
 log = logging.getLogger(__name__)
 
@@ -77,19 +81,6 @@ def available_ks(output_dir: Path) -> list[int]:
         if match:
             found.add(int(match.group(1)))
     return sorted(found)
-
-
-def normalise(W: Any, H: Any) -> tuple[Any, Any]:
-    """Scale each row of ``H`` to peak at 1 and compensate ``W``.
-
-    ``W x H`` is unchanged; what changes is that the tag weights of two genres
-    can now be read side by side.
-    """
-    import numpy as np
-
-    peaks = np.asarray(H).max(axis=1)
-    safe = np.where(peaks > 0, peaks, 1.0)
-    return np.asarray(W) * safe, np.asarray(H) / safe[:, None]
 
 
 def memberships(W: Any) -> tuple[Any, Any]:

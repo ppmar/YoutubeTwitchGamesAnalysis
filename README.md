@@ -9,9 +9,9 @@ Twitch sur `(game_id, year, month)`.
 Première étude : le genre **battle royale**, 39 jeux actifs du dataset Twitch.
 
 Spécification complète : [`docs/SPEC.md`](docs/SPEC.md).
-Correctifs après revue : [`docs/SPEC_FIXES.md`](docs/SPEC_FIXES.md) — non implémentés.
-Calibration du score d'attention : [`docs/SPEC_CALIBRATION.md`](docs/SPEC_CALIBRATION.md) — jalon C0 fait, le reste non.
-Genres par NMF sur la matrice jeu × tags : [`docs/SPEC_GENRES.md`](docs/SPEC_GENRES.md) — non implémentés.
+Correctifs après revue : [`docs/SPEC_FIXES.md`](docs/SPEC_FIXES.md) — implémentés (jalons F1–F8).
+Calibration du score d'attention : [`docs/SPEC_CALIBRATION.md`](docs/SPEC_CALIBRATION.md) — jalons C0–C1 et rollup journalier `video_comment_days` faits ; C3–C5 à venir après collecte de la cohorte.
+Genres par NMF sur la matrice jeu × tags : [`docs/SPEC_GENRES.md`](docs/SPEC_GENRES.md) — implémentés (jalons G1–G5, exécution locale uniquement, hors déploiement Railway).
 Déploiement : [`docs/RAILWAY.md`](docs/RAILWAY.md).
 
 ## Installation
@@ -147,6 +147,12 @@ unités des autres endpoints. C'est le goulot d'étranglement de tout le projet.
 Pour l'étude battle royale, `ytc plan` annonce **1 600 tranches, soit 17 jours** à
 95 appels/jour (100 moins 5 % de marge).
 
+Attention : le quota est celui de la **clé**, pas celui du service. Toute exécution
+locale avec la même `YOUTUBE_API_KEY` consomme le même quota quotidien **sans
+apparaître dans le registre `quota_ledger` de Railway**. Quand l'API annonce
+l'épuisement avant le compteur local, la collecte l'enregistre et l'affiche comme
+avertissement : c'est le signe que la clé sert ailleurs.
+
 > La spec §5 estimait 1 200 à 1 400 appels. L'écart vient d'un choix délibéré : la fenêtre
 > de collecte est **continue** du premier au dernier mois d'un jeu, alors que l'estimation
 > ne comptait que les mois réellement présents dans le top 200 Twitch (728 couples
@@ -182,6 +188,18 @@ Tous ces biais sont structurels, pas des défauts d'implémentation.
 - Les commentaires supprimés et le spam ne sont pas distinguables.
 - Les Shorts gonflent les vues sans engagement comparable.
 - Une vidéo dont l'historique de commentaires est tronqué bascule en méthode B.
+
+**Cohorte de calibration (C1)** — `docs/SPEC_CALIBRATION.md` §12
+
+- Recrutée avec `order=viewCount` : des vidéos déjà visibles à 48 heures, donc déjà en
+  train de marcher. C'est assumé (le score est pondéré par les vues), mais ce n'est pas
+  un échantillon de toutes les vidéos.
+- Mesurée sur des vidéos de fin 2026 et appliquée à un historique de 2016 à 2024 : on
+  suppose que le comportement de commentaire n'a pas changé, alors que Shorts,
+  recommandations et modération ont évolué.
+- Mesurée sur 5 jeux encore actifs et appliquée aux 39 de l'étude, dont des jeux
+  disparus.
+- Elle couvre 8 semaines de vie d'une vidéo ; au-delà, c'est une extrapolation.
 
 **Échantillon**
 

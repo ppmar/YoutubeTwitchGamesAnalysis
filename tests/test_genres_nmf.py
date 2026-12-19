@@ -108,6 +108,89 @@ class TestOneFit:
         assert list(dominant(W)) == [-1, 1, 0]
 
 
+class TestTheDominantGenreIsReadOnTheScaleOfTheTables:
+    """D-04: the grid and ``select`` must call the same genre dominant.
+
+    NMF leaves the split between ``W`` and ``H`` free, so the raw ``W`` of a
+    genre with tiny tag weights is inflated. ``select`` rescales before it
+    derives memberships; the grid has to do the same or its stability is
+    measured on a partition nobody reads.
+    """
+
+    @staticmethod
+    def lopsided():
+        import numpy as np
+
+        # Genre 0: the larger W, a tiny H. Genre 1: a smaller W, H 100x larger.
+        W = np.array([[0.9, 0.5], [0.8, 0.1], [0.3, 0.6], [0.0, 0.0]])
+        H = np.array([[0.01, 0.005, 0.0], [0.0, 0.5, 1.0]])
+        return W, H
+
+    def test_given_h_it_matches_the_normalised_argmax(self) -> None:
+        from ytcollector.genres.nmf import normalise
+
+        W, H = self.lopsided()
+        scaled_W, _ = normalise(W, H)
+        expected = scaled_W.argmax(axis=1)
+        labels = dominant(W, H)
+        assert list(labels[:3]) == list(expected[:3]) == [1, 1, 1]
+
+    def test_it_differs_from_the_unnormalised_reading(self) -> None:
+        W, H = self.lopsided()
+        assert list(dominant(W)) == [0, 0, 1, -1]
+        assert list(dominant(W, H)) == [1, 1, 1, -1]
+
+    def test_a_row_with_no_weight_stays_unlabelled_given_h(self) -> None:
+        W, H = self.lopsided()
+        assert dominant(W, H)[3] == -1
+
+    def test_a_genre_with_an_empty_h_row_does_not_break_the_scaling(self) -> None:
+        import numpy as np
+
+        W = np.array([[0.2, 0.9], [0.0, 0.0]])
+        H = np.array([[0.0, 0.0], [0.5, 0.25]])
+        assert list(dominant(W, H)) == [1, -1]
+        assert np.isfinite(dominant(W, H)).all()
+
+    def test_without_h_nothing_changed(self) -> None:
+        import numpy as np
+
+        W, _ = self.lopsided()
+        assert np.array_equal(dominant(W), dominant(W, None))
+        assert np.array_equal(
+            dominant(W), np.where(W.sum(axis=1) > 0, W.argmax(axis=1), -1)
+        )
+
+    def test_select_still_exposes_the_same_normalise(self) -> None:
+        import numpy as np
+
+        from ytcollector.genres import nmf, select
+
+        assert select.normalise is nmf.normalise
+        W, H = self.lopsided()
+        for ours, theirs in zip(select.normalise(W, H), nmf.normalise(W, H)):
+            assert np.array_equal(ours, theirs)
+
+    def test_the_grid_labels_its_fits_on_the_normalised_scale(self, tmp_path: Path) -> None:
+        """A bootstrap file's labels are those of its own rescaled factorisation."""
+        import numpy as np
+
+        from ytcollector.genres.nmf import BOOTSTRAP_SEED, _subsample, normalise
+
+        matrix = blocks(n_blocks=3, per_block=15)
+        fit_grid(matrix, ks=[3], seeds=1, params=FAST, n_bootstrap=1, output_dir=tmp_path)
+
+        with np.load(tmp_path / "fits" / "k3_b0.npz") as blob:
+            rows, labels = blob["rows"], blob["labels"]
+        expected_rows = _subsample(matrix.shape[0], 0.8, BOOTSTRAP_SEED + 1000 * 3)
+        assert np.array_equal(rows, expected_rows)
+
+        W, H, _, _ = fit_once(matrix[rows], 3, 0, FAST)
+        scaled_W, _ = normalise(W, H)
+        expected = np.where(scaled_W.sum(axis=1) > 0, scaled_W.argmax(axis=1), -1)
+        assert np.array_equal(labels, expected)
+
+
 class TestTheIndicators:
     def test_identical_partitions_score_one(self) -> None:
         import numpy as np

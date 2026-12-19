@@ -264,6 +264,50 @@ class TestReleaseDates:
     def test_an_announced_future_date_is_kept(self) -> None:
         assert parse_release("2028-03-01") == (2028, 3)
 
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "2099-02-31",        # no such day
+            "2023-02-29",        # not a leap year
+            "2020-04-31",
+            "2020-06-00",
+            "Feb 30, 2020",
+            "Jun 31, 2019",
+            "Jun 0, 2019",
+        ],
+    )
+    def test_a_day_the_calendar_does_not_hold_is_refused(self, raw: str) -> None:
+        """D-07: a month is only kept when the date it came from exists."""
+        assert parse_release(raw) is None
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "2025-10x",
+            "2020-01-01 extra",
+            "2020-01-011",
+            "2019-06-04T00:00:00",
+            "x2019-06-04",
+            "Jun 4, 2019 extra",
+            "Jun 2019 extra",
+        ],
+    )
+    def test_a_date_followed_by_anything_else_is_refused(self, raw: str) -> None:
+        """D-07: the ISO pattern used to match a prefix and ignore the rest."""
+        assert parse_release(raw) is None
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("2024-02-29", (2024, 2)),   # a leap day that exists
+            ("Feb 29, 2024", (2024, 2)),
+            ("2020-12-31", (2020, 12)),
+            ("  2019-06-04  ", (2019, 6)),
+        ],
+    )
+    def test_real_dates_at_the_edges_are_still_read(self, raw: str, expected: tuple) -> None:
+        assert parse_release(raw) == expected
+
     def test_a_year_alone_is_not_placed_in_january(self) -> None:
         assert parse_release("2019") is None
 
@@ -342,6 +386,73 @@ class TestSupply:
         assert supply.by_month["n_releases_weighted"].sum() == pytest.approx(
             n_games // 2, abs=1e-6
         )
+
+    @staticmethod
+    def dated_model(dates: list[str]):
+        """Just what ``genre_supply`` reads: the shares and the release dates."""
+        from types import SimpleNamespace
+
+        import numpy as np
+        import pandas as pd
+
+        # Two genres; every game's shares sum to 1, alternating which one leads.
+        shares = np.array([[0.75, 0.25] if i % 2 == 0 else [0.4, 0.6] for i in range(len(dates))])
+        rows = pd.DataFrame({"release_date": pd.Series(dates, dtype="string")})
+        return SimpleNamespace(shares=shares, rows=rows)
+
+    def test_a_cutoff_sets_announced_games_apart(self) -> None:
+        """D-07: after ``as_of`` a date is an announcement, not a release."""
+        model = self.dated_model(
+            [
+                "2020-05-01",   # history
+                "2026-11-30",   # the cutoff month itself: still history
+                "2026-12-01",   # one month past the cutoff
+                "2028-03-01",   # announced
+                "TBA",          # unreadable
+                "9999-12-31",   # the export's "no date"
+                "2099-02-31",   # not a date at all, so unreadable and not future
+            ]
+        )
+        supply = genre_supply(model, as_of=(2026, 11))
+
+        assert supply.games_dated == 2
+        assert supply.games_future == 2
+        assert supply.games_undated == 3
+        assert supply.games_dated + supply.games_future + supply.games_undated == 7
+        # Only the unreadable games weigh in undated_weight, one whole game each.
+        assert supply.undated_weight == pytest.approx(3.0)
+
+        month = supply.by_month
+        assert sorted(set(zip(month["year"], month["month"]))) == [(2020, 5), (2026, 11)]
+        assert month["n_releases_dominant"].sum() == 2
+        assert month["n_releases_weighted"].sum() == pytest.approx(2.0, abs=1e-6)
+        assert sorted(set(supply.by_year["year"])) == [2020, 2026]
+        assert supply.by_year["n_releases_dominant"].sum() == 2
+        assert supply.by_year["n_releases_weighted"].sum() == pytest.approx(2.0, abs=1e-6)
+
+    def test_without_a_cutoff_announced_games_stay_in_the_tables(self) -> None:
+        """The default is unchanged: every readable date is counted."""
+        model = self.dated_model(["2020-05-01", "2026-12-01", "2028-03-01", "TBA"])
+        supply = genre_supply(model)
+
+        assert supply.games_future == 0
+        assert supply.games_dated == 3
+        assert supply.games_undated == 1
+        assert 2028 in set(supply.by_year["year"])
+
+    def test_a_cutoff_after_every_date_changes_nothing(self) -> None:
+        model = self.dated_model(["2020-05-01", "2021-06-01", "TBA"])
+        plain, cut = genre_supply(model), genre_supply(model, as_of=(2026, 11))
+
+        assert cut.games_future == 0
+        assert (cut.games_dated, cut.games_undated) == (plain.games_dated, plain.games_undated)
+        assert cut.by_month.equals(plain.by_month)
+        assert cut.by_year.equals(plain.by_year)
+
+    def test_a_cutoff_that_is_not_a_month_is_refused(self) -> None:
+        model = self.dated_model(["2020-05-01"])
+        with pytest.raises(ValueError, match="as_of"):
+            genre_supply(model, as_of=(2026, 13))
 
     def test_the_files_are_written(self, fitted: Path, tmp_path: Path) -> None:  # noqa: F811
         import pandas as pd
