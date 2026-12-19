@@ -310,22 +310,47 @@ def _video_rows(session: Session, study: str) -> list:
     ).scalars().all()
 
 
-def _comment_counts(session: Session) -> dict[str, dict[str, int]]:
+def _comment_counts(session: Session, study: str) -> dict[str, dict[str, int]]:
+    matched_videos = (
+        select(GameVideo.video_id)
+        .where(GameVideo.study == study, GameVideo.title_match.is_(True))
+        .distinct()
+        .subquery()
+    )
+    dialect = session.get_bind().dialect.name
+    if dialect == "postgresql":
+        month_expr = func.to_char(func.timezone("UTC", Comment.comment_published_at), "YYYY-MM")
+    elif dialect == "sqlite":
+        month_expr = func.strftime("%Y-%m", Comment.comment_published_at)
+    else:
+        rows = session.execute(
+            select(Comment.video_id, Comment.comment_published_at).join(
+                matched_videos, Comment.video_id == matched_videos.c.video_id
+            )
+        ).all()
+        fallback: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        for video_id, published in rows:
+            fallback[video_id][month_of(published)] += 1
+        return {k: dict(v) for k, v in fallback.items()}
+
     rows = session.execute(
-        select(Comment.video_id, Comment.comment_published_at)
+        select(Comment.video_id, month_expr.label("month"), func.count())
+        .join(matched_videos, Comment.video_id == matched_videos.c.video_id)
+        .group_by(Comment.video_id, month_expr)
     ).all()
-    counts: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
-    for video_id, published in rows:
-        counts[video_id][month_of(published)] += 1
-    return {k: dict(v) for k, v in counts.items()}
+    counts: dict[str, dict[str, int]] = defaultdict(dict)
+    for video_id, month, total in rows:
+        if month:
+            counts[video_id][str(month)] = int(total)
+    return dict(counts)
 
 
-def build_curves(
+def _build_curves(
     session: Session, study: str, calibrated: bool = False
-) -> tuple[list[VideoCurve], dict[str, str]]:
-    """Spread every matched video's views over months. Returns curves and methods."""
+) -> tuple[list[VideoCurve], dict[str, str], dict[str, dict[str, int]]]:
+    """Spread every matched video's views over months, returning reusable counts."""
     videos = _video_rows(session, study)
-    comments = _comment_counts(session)
+    comments = _comment_counts(session, study)
     states = {
         state.video_id: state for state in session.scalars(select(VideoCommentState))
     }
@@ -342,7 +367,10 @@ def build_curves(
         counts = comments.get(video.video_id, {})
         state = states.get(video.video_id)
         usable = (
-            not (state and (state.truncated or state.disabled))
+            state is not None
+            and bool(state.complete)
+            and not state.truncated
+            and not state.disabled
             and sum(counts.values()) >= MIN_COMMENTS_FOR_METHOD_A
         )
         if usable:
@@ -375,12 +403,20 @@ def build_curves(
             curves.append(VideoCurve(video.video_id, METHOD_B, series))
 
     methods = {c.video_id: c.method for c in curves}
+    return curves, methods, comments
+
+
+def build_curves(
+    session: Session, study: str, calibrated: bool = False
+) -> tuple[list[VideoCurve], dict[str, str]]:
+    """Spread every matched video's views over months. Returns curves and methods."""
+    curves, methods, _ = _build_curves(session, study, calibrated=calibrated)
     return curves, methods
 
 
 def build(session: Session, study: str, calibrated: bool = False) -> int:
     """Compute and store the monthly attention score. Returns rows written."""
-    curves, _ = build_curves(session, study, calibrated=calibrated)
+    curves, _, dated_by_video_month = _build_curves(session, study, calibrated=calibrated)
     if not curves:
         return 0
 
@@ -406,15 +442,8 @@ def build(session: Session, study: str, calibrated: bool = False) -> int:
             if curve.method == METHOD_A:
                 from_a[(game_id, month)] += value
 
-    # Comments dated in each month, per video. The column used to carry the
-    # game's total on every row, which told a reader nothing about the month
-    # (SPEC_CALIBRATION 3.3).
-    dated_by_video_month: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
-    for video_id, published in session.execute(
-        select(Comment.video_id, Comment.comment_published_at)
-    ).all():
-        dated_by_video_month[video_id][month_of(published)] += 1
-
+    # Comments dated in each month, per video. Reuses the single SQL GROUP BY
+    # computed inside `_build_curves` instead of scanning `comments` twice.
     peaks: dict[str, float] = defaultdict(float)
     for (game_id, _), value in raw.items():
         peaks[game_id] = max(peaks[game_id], value)

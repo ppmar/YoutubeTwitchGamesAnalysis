@@ -28,6 +28,7 @@ def add_video(
     comments: dict[str, int] | None = None,
     game_id: str = "apex",
     truncated: bool = False,
+    complete: bool | None = True,
     video_type: str = "gameplay",
     is_short: bool = False,
     collected_at: datetime = NOW,
@@ -41,11 +42,13 @@ def add_video(
         published_at=at(published), view_count=views, comment_count=total,
         video_type=video_type, is_short_proxy=is_short,
     ))
+    from ytcollector.stages.comments import mark_state
+
     if truncated:
         # Collection state lives on the video now, not on the snapshot.
-        from ytcollector.stages.comments import mark_state
-
         mark_state(session, video_id, truncated=True)
+    elif comments and complete is not None:
+        mark_state(session, video_id, complete=complete)
     for month, count in (comments or {}).items():
         for i in range(count):
             session.add(Comment(  # type: ignore[attr-defined]
@@ -142,6 +145,18 @@ class TestMethodSelection:
         _, methods = attention.build_curves(game, "s")  # type: ignore[arg-type]
         assert methods["v1"] == attention.METHOD_B
 
+    def test_an_incomplete_video_falls_back_to_method_b(self, game: object) -> None:
+        add_video(game, "v1", "2020-01", 1000, {"2020-01": 100}, complete=False)
+        game.commit()  # type: ignore[attr-defined]
+        _, methods = attention.build_curves(game, "s")  # type: ignore[arg-type]
+        assert methods["v1"] == attention.METHOD_B
+
+    def test_a_video_without_comment_state_falls_back_to_method_b(self, game: object) -> None:
+        add_video(game, "v1", "2020-01", 1000, {"2020-01": 100}, complete=None)
+        game.commit()  # type: ignore[attr-defined]
+        _, methods = attention.build_curves(game, "s")  # type: ignore[arg-type]
+        assert methods["v1"] == attention.METHOD_B
+
     def test_every_curve_conserves_its_video_views(self, game: object) -> None:
         add_video(game, "v1", "2020-01", 1000, {"2020-01": 40, "2020-03": 60})
         add_video(game, "v2", "2020-02", 7777, {"2020-02": 2})
@@ -208,6 +223,29 @@ class TestBuild:
 
     def test_no_videos_writes_nothing(self, game: object) -> None:
         assert attention.build(game, "s") == 0  # type: ignore[arg-type]
+
+    def test_build_aggregates_comments_in_sql_once(self, game: object) -> None:
+        from sqlalchemy import event
+
+        add_video(game, "v1", "2020-01", 1000, {"2020-01": 40, "2020-02": 10})
+        game.commit()  # type: ignore[attr-defined]
+
+        queries: list[str] = []
+
+        def record(conn, cursor, statement, parameters, context, executemany):  # type: ignore[no-untyped-def]
+            lowered = statement.lower()
+            if "from comments" in lowered and "select" in lowered:
+                queries.append(lowered)
+
+        engine = game.get_bind()  # type: ignore[attr-defined]
+        event.listen(engine, "before_cursor_execute", record)
+        try:
+            attention.build(game, "s")  # type: ignore[arg-type]
+        finally:
+            event.remove(engine, "before_cursor_execute", record)
+
+        assert len(queries) == 1
+        assert "group by" in queries[0]
 
 
 class TestCalibration:

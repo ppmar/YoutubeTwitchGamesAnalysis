@@ -70,13 +70,17 @@ def add_video(
     ))
 
 
-def add_comments(session: object, video_id: str, months: dict[str, int]) -> None:
+def add_comments(
+    session: object, video_id: str, months: dict[str, int], complete: bool = True
+) -> None:
     for month, count in months.items():
         for i in range(count):
             session.add(Comment(  # type: ignore[attr-defined]
                 video_id=video_id, comment_id_hash=f"{video_id}-{month}-{i}",
                 comment_published_at=datetime.fromisoformat(f"{month}-02T12:00:00+00:00"),
             ))
+    if complete:
+        comments_stage.mark_state(session, video_id, complete=True)  # type: ignore[arg-type]
 
 
 class TestTruncationSurvivesRefresh:
