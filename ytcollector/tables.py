@@ -243,6 +243,132 @@ def twitch_game_month(session: Session, study: str, twitch: pd.DataFrame) -> pd.
     ]
 
 
+SHAPE_COLUMNS = [
+    "game_id",
+    "game_name",
+    "role",
+    "enabled",
+    "hours_watched_total",
+    "months_in_top200",
+    "first_month",
+    "last_month",
+    "peak_month",
+    "peak_hours",
+    "rise_months",
+    "rise_censored",
+    "half_life_months",
+    "half_life_censored",
+    "presence_after_peak_months",
+]
+
+
+def _months_diff(start: str, end: str) -> int:
+    def _index(month: str) -> int:
+        year, mon = (int(part) for part in month.split("-"))
+        return year * 12 + mon
+
+    return _index(end) - _index(start)
+
+
+def twitch_game_shape(session: Session, study: str, twitch: pd.DataFrame) -> pd.DataFrame:
+    """Cycle shape metrics per game on its valid Twitch months (SPEC_FIXES F4).
+
+    Uses the full unfiltered ``twitch`` table to determine the dataset bounds
+    and each month's 200th-rank hours threshold so absence can be distinguished
+    from indeterminacy when computing durable half-life.
+    """
+    from ytcollector.planning import month_range
+
+    if twitch.empty:
+        return pd.DataFrame(columns=SHAPE_COLUMNS)
+
+    folded = twitch_game_month(session, study, twitch)
+    if folded.empty:
+        return pd.DataFrame(columns=SHAPE_COLUMNS)
+
+    dataset_first = str(twitch["month"].min())
+    dataset_last = str(twitch["month"].max())
+    floor_200 = {
+        str(month): int(hours)
+        for month, hours in twitch.groupby("month")["hours_watched"].min().items()
+    }
+    all_months = month_range(dataset_first, dataset_last)
+    roster = {
+        row.game_id: row
+        for row in session.scalars(select(Game).where(Game.study == study))
+    }
+
+    records: list[dict[str, Any]] = []
+    for game_id, group in folded.groupby("game_id"):
+        ordered = group.sort_values("year_month")
+        obs = {
+            str(row.year_month): int(row.hours_watched)
+            for row in ordered.itertuples()
+        }
+        first_month = min(obs)
+        last_month = max(obs)
+        # Highest hours_watched; ties break toward the earliest month.
+        peak_month, peak_hours = max(
+            sorted(obs.items()), key=lambda item: item[1]
+        )
+        rise_months = _months_diff(first_month, peak_month)
+        rise_censored = first_month == dataset_first
+        presence_after_peak = _months_diff(peak_month, last_month)
+
+        threshold = 0.5 * peak_hours
+        after = [month for month in all_months if month > peak_month]
+        under: dict[str, bool] = {}
+        for month in after:
+            if month in obs:
+                under[month] = obs[month] < threshold
+            else:
+                under[month] = month in floor_200 and floor_200[month] < threshold
+
+        if not after or not under[after[-1]]:
+            half_life_censored = True
+            half_life_months = _months_diff(peak_month, dataset_last)
+        else:
+            m_star = after[-1]
+            for month in reversed(after):
+                if under[month]:
+                    m_star = month
+                else:
+                    break
+            half_life_censored = False
+            half_life_months = _months_diff(peak_month, m_star)
+
+        meta = roster.get(str(game_id))
+        records.append(
+            {
+                "game_id": str(game_id),
+                "game_name": meta.game_name if meta is not None else str(game_id),
+                "role": meta.role if meta is not None else "",
+                "enabled": bool(meta.enabled) if meta is not None else False,
+                "hours_watched_total": int(
+                    meta.hours_watched_total
+                    if meta is not None and meta.hours_watched_total is not None
+                    else sum(obs.values())
+                ),
+                "months_in_top200": len(obs),
+                "first_month": first_month,
+                "last_month": last_month,
+                "peak_month": peak_month,
+                "peak_hours": int(peak_hours),
+                "rise_months": int(rise_months),
+                "rise_censored": bool(rise_censored),
+                "half_life_months": int(half_life_months),
+                "half_life_censored": bool(half_life_censored),
+                "presence_after_peak_months": int(presence_after_peak),
+            }
+        )
+
+    frame = pd.DataFrame(records, columns=SHAPE_COLUMNS)
+    return frame.sort_values(
+        ["hours_watched_total", "peak_hours", "game_id"],
+        ascending=[False, False, True],
+    ).reset_index(drop=True)
+
+
 def write_game_month(session: Session, study: str, frame: pd.DataFrame) -> int:
     """Replace the study's rows in ``yt_game_month``.
 

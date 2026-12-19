@@ -79,6 +79,18 @@ class TestBuildFranchises:
         assert out[0]["youtube"] == [["2020-01", 100.0]]
         assert out[0]["membersWithAttention"] == ["pubg", "pubg-mobile"]
 
+    def test_it_sums_raw_attention_before_reindexing(self) -> None:
+        out = build_franchises(
+            Study([Franchise("pubg", ["pubg", "pubg-mobile"])]),
+            [series("pubg", [("2020-01", 1)])],
+            [
+                {"game_id": "pubg", "year": 2020, "month": 1, "raw": 10_000.0, "index": 100.0},
+                {"game_id": "pubg", "year": 2020, "month": 2, "raw": 5_000.0, "index": 50.0},
+                {"game_id": "pubg-mobile", "year": 2020, "month": 2, "raw": 100.0, "index": 100.0},
+            ],
+        )
+        assert out[0]["youtube"] == [["2020-01", 100.0], ["2020-02", 51.0]]
+
     def test_a_member_with_no_data_is_simply_absent(self) -> None:
         out = build_franchises(
             Study([Franchise("pubg", ["pubg", "pubg-mobile"])]),

@@ -57,3 +57,9 @@ http:
 storage:
   # Skip comment collection once the PostgreSQL database reaches this size.
   max_db_bytes: 4000000000
+
+reliability:
+  # Thresholds for marking a YouTube-vs-Twitch peak comparison as reliable (F3).
+  min_share_a_at_peak: 0.5
+  min_view_coverage: 0.5
+  min_slices_done_ratio: 0.9

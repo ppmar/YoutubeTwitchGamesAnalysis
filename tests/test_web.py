@@ -168,11 +168,19 @@ class TestRuntimeDirectories:
 
 class TestExports:
     def test_every_export_downloads_as_csv(self, client: TestClient) -> None:
-        for name in ("games", "twitch_game_month", "yt_game_month", "joined"):
+        for name in ("games", "twitch_game_month", "twitch_game_shape", "yt_game_month", "joined"):
             response = client.get(f"/export/{name}.csv")
             assert response.status_code == 200, name
             assert response.headers["content-type"].startswith("text/csv")
             assert f"{name}.csv" in response.headers["content-disposition"]
+
+    def test_shape_export_has_expected_columns(self, client: TestClient) -> None:
+        body = client.get("/export/twitch_game_shape.csv").text
+        header = body.splitlines()[0]
+        assert header.startswith("game_id,game_name,role,enabled,")
+        assert "rise_months" in header
+        assert "half_life_months" in header
+        assert "half_life_censored" in header
 
     def test_games_export_has_a_row_per_entry(self, client: TestClient) -> None:
         body = client.get("/export/games.csv").text
@@ -379,3 +387,18 @@ class TestCoverageAndLiveness:
         headers = {"Authorization": f"Basic {token}"}
         assert client.get("/", headers=headers).status_code == 200
         assert client.get("/export/games.csv", headers=headers).status_code == 200
+
+    def test_state_exposes_shape_reliability_cohort_and_status(self, client: TestClient) -> None:
+        web.clear_state_cache()
+        state = client.get("/api/state").json()
+        assert state["collector"]["status"] == "idle"
+        assert state["twitchWindow"]["first"] is not None
+        assert state["twitchWindow"]["last"] is not None
+        assert state["shape"]
+        assert "halfLifeMonths" in state["shape"][0]
+        assert "riseCensored" in state["shape"][0]
+        assert "fortnite" in state["reliability"]
+        assert state["reliability"]["fortnite"]["status"] == "provisoire"
+        assert state["cohort"]["cohort"] == "calibration"
+        assert state["cohort"]["configured"] is True
+        assert state["cohort"]["total"] == 0

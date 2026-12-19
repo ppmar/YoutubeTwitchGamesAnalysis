@@ -26,6 +26,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ytcollector import tables
+from ytcollector.attention import months_between
 from ytcollector.config import database_url, load_settings, load_study
 from ytcollector.db import readonly_session_scope
 from ytcollector.games import load_twitch_months
@@ -36,12 +37,14 @@ from ytcollector.models import (
     GameMonth,
     GameVideo,
     QuotaLedger,
+    Task,
     VideoCommentDay,
     VideoCommentState,
     VideoSnapshot,
 )
 from ytcollector.planning import day_estimate
 from ytcollector.quota import PACIFIC, QuotaLimits, QuotaTracker, exhaustion_warnings
+from ytcollector.stages import cohort as cohort_stage
 from ytcollector.stages import comments as comments_stage
 from ytcollector.stages import search as search_stage
 from ytcollector.tasks import TaskQueue
@@ -232,7 +235,8 @@ def build_franchises(
                 continue
             members_with_attention.add(row["game_id"])
             month = f"{row['year']}-{row['month']:02d}"
-            youtube_months[month] = youtube_months.get(month, 0.0) + (row["index"] or 0.0)
+            value = row["raw"] if row.get("raw") is not None else row.get("index")
+            youtube_months[month] = youtube_months.get(month, 0.0) + float(value or 0.0)
 
         twitch = _reindex([[m, twitch_months[m]] for m in sorted(twitch_months)])
         youtube = _reindex([[m, youtube_months[m]] for m in sorted(youtube_months)])
@@ -245,6 +249,110 @@ def build_franchises(
             "twitch": twitch,
             "youtube": youtube,
         })
+    return out
+
+
+def build_reliability(
+    series: list[dict[str, Any]],
+    attention: list[dict[str, Any]],
+    coverage_by_game: dict[str, dict[str, Any]],
+    slices_by_game: dict[str, int],
+    slices_done_by_game: dict[str, int],
+    dataset_last_month: str | None,
+    thresholds: dict[str, float],
+) -> dict[str, dict[str, Any]]:
+    """Compute F3 peak comparison and reliability status per game server-side."""
+    min_share_a = float(thresholds.get("min_share_a_at_peak", 0.5))
+    min_view_cov = float(thresholds.get("min_view_coverage", 0.5))
+    min_slices = float(thresholds.get("min_slices_done_ratio", 0.9))
+
+    series_by_id = {item["game_id"]: item for item in series}
+    attention_by_id: dict[str, list[dict[str, Any]]] = {}
+    for row in attention:
+        attention_by_id.setdefault(row["game_id"], []).append(row)
+
+    out: dict[str, dict[str, Any]] = {}
+    for game_id in sorted(set(series_by_id) | set(attention_by_id)):
+        tw_points = sorted(series_by_id.get(game_id, {}).get("points", []), key=lambda p: p[0])
+        start = tw_points[0][0] if tw_points else None
+        end = dataset_last_month if (start and dataset_last_month) else None
+        common_window = {"start": start, "end": end} if start and end else None
+
+        twitch_peak: str | None = None
+        if tw_points:
+            twitch_peak = max(tw_points, key=lambda p: p[1])[0]
+
+        yt_rows = sorted(
+            attention_by_id.get(game_id, []),
+            key=lambda r: (r["year"], r["month"]),
+        )
+        if common_window is not None:
+            yt_in_window = [
+                r
+                for r in yt_rows
+                if common_window["start"] <= f"{r['year']}-{r['month']:02d}" <= common_window["end"]
+            ]
+        else:
+            yt_in_window = []
+
+        youtube_peak: str | None = None
+        peak_row: dict[str, Any] | None = None
+        if yt_in_window:
+            peak_row = max(
+                yt_in_window,
+                key=lambda r: float(
+                    (r["raw"] if r.get("raw") is not None else r.get("index")) or 0.0
+                ),
+            )
+            youtube_peak = f"{peak_row['year']}-{peak_row['month']:02d}"
+
+        lead_months = (
+            months_between(youtube_peak, twitch_peak)
+            if (youtube_peak is not None and twitch_peak is not None)
+            else None
+        )
+        share_a_at_peak = float(peak_row.get("share_a") or 0.0) if peak_row is not None else 0.0
+        view_coverage = float(coverage_by_game.get(game_id, {}).get("viewCoverage", 0.0))
+        slices_done = int(slices_done_by_game.get(game_id, 0))
+        slices_planned = max(int(slices_by_game.get(game_id, 0)), slices_done)
+        slices_done_ratio = (
+            round(slices_done / slices_planned, 4) if slices_planned > 0 else 0.0
+        )
+
+        if youtube_peak is None:
+            status = "provisoire"
+            limiting_reason: str | None = "aucune donnée YouTube sur la fenêtre commune"
+        else:
+            failures: list[tuple[float, str]] = []
+            if share_a_at_peak < min_share_a:
+                ratio = share_a_at_peak / min_share_a if min_share_a > 0 else 0.0
+                failures.append((ratio, f"{round(share_a_at_peak * 100)} % de méthode A au pic"))
+            if view_coverage < min_view_cov:
+                ratio = view_coverage / min_view_cov if min_view_cov > 0 else 0.0
+                failures.append((ratio, f"{round(view_coverage * 100)} % des vues couvertes"))
+            if slices_done_ratio < min_slices:
+                ratio = slices_done_ratio / min_slices if min_slices > 0 else 0.0
+                failures.append((ratio, f"collecte à {round(slices_done_ratio * 100)} %"))
+            if not failures:
+                status = "fiable"
+                limiting_reason = None
+            else:
+                status = "provisoire"
+                limiting_reason = min(failures, key=lambda item: item[0])[1]
+
+        out[game_id] = {
+            "commonWindow": common_window,
+            "twitchPeak": twitch_peak,
+            "youtubePeak": youtube_peak,
+            "leadMonths": lead_months,
+            "shareAAtPeak": round(share_a_at_peak, 4),
+            "viewCoverage": round(view_coverage, 4),
+            "slicesDone": slices_done,
+            "slicesPlanned": slices_planned,
+            "slicesDoneRatio": slices_done_ratio,
+            "status": status,
+            "limitingReason": limiting_reason,
+        }
     return out
 
 
@@ -274,6 +382,20 @@ def collect_state(session: Session, study: str) -> dict[str, Any]:
     slices_by_game: dict[str, int] = {}
     for item in planned:
         slices_by_game[item.game_id] = slices_by_game.get(item.game_id, 0) + 1
+
+    slices_done_by_game: dict[str, int] = {}
+    for task_key, payload in session.execute(
+        select(Task.task_key, Task.payload).where(
+            Task.study == study,
+            Task.kind == "search",
+            Task.status == "done",
+        )
+    ).all():
+        game_id = (payload or {}).get("game_id") if isinstance(payload, dict) else None
+        if not game_id:
+            game_id = str(task_key).partition(":")[0]
+        if game_id:
+            slices_done_by_game[str(game_id)] = slices_done_by_game.get(str(game_id), 0) + 1
 
     queue = TaskQueue(session, study)
     progress = queue.progress("search")
@@ -314,7 +436,37 @@ def collect_state(session: Session, study: str) -> dict[str, Any]:
         or 0
     )
 
-    months = tables.twitch_game_month(session, study, twitch_frame())
+    tw_frame = twitch_frame()
+    twitch_window = (
+        {
+            "first": str(tw_frame["month"].min()),
+            "last": str(tw_frame["month"].max()),
+        }
+        if not tw_frame.empty
+        else {"first": None, "last": None}
+    )
+    months = tables.twitch_game_month(session, study, tw_frame)
+    shape_frame = tables.twitch_game_shape(session, study, tw_frame)
+    shape = [
+        {
+            "game_id": str(row.game_id),
+            "name": str(row.game_name),
+            "role": str(row.role),
+            "enabled": bool(row.enabled),
+            "hours": int(row.hours_watched_total),
+            "months": int(row.months_in_top200),
+            "first": str(row.first_month),
+            "last": str(row.last_month),
+            "peak": str(row.peak_month),
+            "peakHours": int(row.peak_hours),
+            "riseMonths": int(row.rise_months),
+            "riseCensored": bool(row.rise_censored),
+            "halfLifeMonths": int(row.half_life_months),
+            "halfLifeCensored": bool(row.half_life_censored),
+            "presenceAfterPeakMonths": int(row.presence_after_peak_months),
+        }
+        for row in shape_frame.itertuples()
+    ]
     series = []
     if not months.empty:
         names = {g.game_id: g.game_name for g in roster}
@@ -342,6 +494,7 @@ def collect_state(session: Session, study: str) -> dict[str, Any]:
             "game_id": row.game_id,
             "year": row.year,
             "month": row.month,
+            "raw": row.attention_raw,
             "index": row.attention_index,
             "share_a": row.share_method_a,
             "videos": row.n_videos_published,
@@ -459,6 +612,23 @@ def collect_state(session: Session, study: str) -> dict[str, Any]:
         or 0
     )
 
+    reliability_cfg = settings.get("reliability", {}) or {}
+    reliability_thresholds = {
+        "min_share_a_at_peak": float(reliability_cfg.get("min_share_a_at_peak", 0.5)),
+        "min_view_coverage": float(reliability_cfg.get("min_view_coverage", 0.5)),
+        "min_slices_done_ratio": float(reliability_cfg.get("min_slices_done_ratio", 0.9)),
+    }
+    reliability = build_reliability(
+        series=series,
+        attention=attention,
+        coverage_by_game=coverage["byGame"],
+        slices_by_game=slices_by_game,
+        slices_done_by_game=slices_done_by_game,
+        dataset_last_month=twitch_window["last"],
+        thresholds=reliability_thresholds,
+    )
+    cohort = cohort_stage.cohort_status(session)
+
     last_activity = session.scalar(
         select(func.max(QuotaLedger.updated_at)).where(
             (QuotaLedger.search_calls > 0) | (QuotaLedger.units > 0)
@@ -476,18 +646,46 @@ def collect_state(session: Session, study: str) -> dict[str, Any]:
         and done < total_slices
         and (hours_since_activity is None or hours_since_activity > STALL_AFTER_HOURS)
     )
+    any_running = progress["running"] > 0
+    quota_blocked = bool(
+        (quota["search_remaining"] <= 0 or quota.get("search_exhausted"))
+        and (total_slices - done > 0)
+    ) or bool(
+        (quota["units_remaining"] <= 0 or quota.get("units_exhausted"))
+        and coverage["sampleComplete"] < coverage["sampleVideos"]
+    )
     if stalled:
+        collector_status = "stalled"
         age = (
             f" · aucune activité depuis {int(hours_since_activity)} h"
             if hours_since_activity is not None
             else " · aucune activité récente"
         )
         state_label = f"collecte à l'arrêt{age}"
-    else:
+    elif any_running:
+        collector_status = "running"
         state_label = (
-            ("collecte en cours" if done else "en veille")
-            + f" · {quota['search_remaining']} appels restants"
-            + f" sur {limits.usable_search_calls} aujourd'hui"
+            f"collecte en cours · {quota['search_remaining']}/{limits.usable_search_calls}"
+            f" recherches · {quota['units_remaining']}/{limits.usable_units} unités"
+        )
+    elif total_slices > 0 and done >= total_slices and progress["pending"] == 0:
+        collector_status = "completed"
+        state_label = "collecte terminée"
+    elif done > 0 and quota_blocked:
+        collector_status = "waiting_quota"
+        state_label = f"en attente du quota · remise à zéro dans {hours_left} h {minutes_left:02d}"
+    elif done > 0:
+        collector_status = "scheduled"
+        state_label = (
+            f"en attente du prochain passage · {quota['search_remaining']}"
+            f"/{limits.usable_search_calls} recherches · {quota['units_remaining']}"
+            f"/{limits.usable_units} unités"
+        )
+    else:
+        collector_status = "idle"
+        state_label = (
+            f"en veille · {quota['search_remaining']}/{limits.usable_search_calls}"
+            f" recherches · {quota['units_remaining']}/{limits.usable_units} unités"
         )
 
     return {
@@ -501,6 +699,7 @@ def collect_state(session: Session, study: str) -> dict[str, Any]:
         + " heure du Pacifique",
         "stateLabel": state_label,
         "collector": {
+            "status": collector_status,
             "lastActivityAt": last_activity.isoformat() if last_activity is not None else None,
             "hoursSinceActivity": hours_since_activity,
             "stalled": stalled,
@@ -563,15 +762,22 @@ def collect_state(session: Session, study: str) -> dict[str, Any]:
                 "rank": g.best_rank,
                 "hours": g.hours_watched_total,
                 "slices": slices_by_game.get(g.game_id, 0),
+                "slicesDone": slices_done_by_game.get(g.game_id, 0),
                 "validFrom": g.valid_from,
                 "viewCoverage": coverage["byGame"].get(g.game_id, {}).get("viewCoverage", 0.0),
+                "reliabilityStatus": reliability.get(g.game_id, {}).get("status"),
             }
             for g in sorted(roster, key=lambda g: -(g.hours_watched_total or 0))
         ],
+        "twitchWindow": twitch_window,
         "series": series,
+        "shape": shape,
         "restOfGenre": rest,
         "franchises": franchises,
         "attention": attention,
+        "reliability": reliability,
+        "reliabilityThresholds": reliability_thresholds,
+        "cohort": cohort,
     }
 
 
@@ -584,6 +790,7 @@ EXPORTS = {
     "yt_game_month": "Le résultat : score d'attention et agrégats mensuels par jeu.",
     "games": "Les jeux de l'étude et leurs agrégats Twitch.",
     "twitch_game_month": "Twitch replié à une ligne par jeu et par mois.",
+    "twitch_game_shape": "Forme des cycles Twitch (montée, demi-vie durable, censure).",
     "joined": "Twitch et YouTube joints sur (game_id, year, month).",
 }
 
@@ -598,6 +805,9 @@ def _export_frame(session: Session, study: str, name: str) -> Any:
 
     if name == "twitch_game_month":
         return tables.twitch_game_month(session, study, twitch_frame())
+
+    if name == "twitch_game_shape":
+        return tables.twitch_game_shape(session, study, twitch_frame())
 
     rows = pd.DataFrame(
         [
