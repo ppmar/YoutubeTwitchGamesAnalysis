@@ -70,6 +70,7 @@
       <button type="button" role="tab" id="t-twitch" aria-controls="p-twitch">Twitch</button>
       <button type="button" role="tab" id="t-youtube" aria-controls="p-youtube">YouTube</button>
       <button type="button" role="tab" id="t-franchises" aria-controls="p-franchises">Franchises</button>
+      <button type="button" role="tab" id="t-sources" aria-controls="p-sources">3 sources</button>
       <button type="button" role="tab" id="t-jeux" aria-controls="p-jeux">Les jeux</button>
       <button type="button" role="tab" id="t-matrice" aria-controls="p-matrice">Matrice jeu × tags</button>
       <button type="button" role="tab" id="t-donnees" aria-controls="p-donnees">Données</button>
@@ -256,6 +257,69 @@
     </section>
   </div>
 
+  <div class="panel" id="p-sources" role="tabpanel" aria-labelledby="t-sources" tabindex="-1">
+    <section class="band" aria-labelledby="h-sources">
+      <p class="eyebrow">3 sources · Pics</p>
+      <h2 id="h-sources">Quand l’attention atteint-elle son pic ?</h2>
+      <p class="note">Pour chaque jeu, on compare les recherches Google Trends (GT), les heures regardées sur Twitch et l’attention estimée par le collecteur YouTube. Sur la période indiquée dans la fiche{% if state.twitchWindow.last %}, jusqu’en <b>{{ state.twitchWindow.last }}</b>{% endif %}, chaque série est ramenée à une échelle de <b>0 à 100</b>. Son maximum vaut 100. En cas d’égalité, on retient le premier mois. Une série de zéros n’a pas de pic. <b>Un décalage ne prouve aucun lien de causalité.</b></p>
+      {% set summary = state.triSource.summary %}
+      <dl class="readout">
+        <div data-source-total><dt>Jeux comparés</dt><dd><strong>{{ summary.totalGames | fr }}</strong></dd></div>
+        <div data-source-three><dt>3 sources avec pic</dt><dd><strong>{{ summary.withAllThree | fr }}</strong><small>GT Web, Twitch et attention YouTube</small></dd></div>
+        {% for name, key, lag in [('GT Web', 'gtWebVsTwitch', summary.medianGtWebVsTwitch), ('GT YouTube', 'gtYoutubeVsTwitch', summary.medianGtYoutubeVsTwitch)] %}
+        <div><dt>Écart médian {{ name }} / Twitch</dt><dd data-source-median="{{ key }}">{% if lag is not none %}<strong>{{ '+' if lag > 0 else '' }}{{ '%g'|format(lag)|replace('.', ',')|replace('-', '−') }}</strong> mois{% else %}Indisponible{% endif %}<small>n = {{ summary.lagCounts[key] | fr }}</small></dd></div>
+        {% endfor %}
+      </dl>
+      <p class="hint">Chaque médiane porte sur les jeux sélectionnés dont les deux pics sont dans la fenêtre. <b>+2 mois</b> indique un pic deux mois avant Twitch, <b>−2 mois</b> deux mois après.</p>
+      <div data-source-tools hidden>
+        <div class="controls">
+          <div class="field"><span>Google Trends</span>
+            <div class="pills" role="group" aria-label="Google Trends" data-source-gt>
+              <button aria-pressed="true" value="gtWeb">Web</button>
+              <button aria-pressed="false" value="gtYoutube">YouTube</button>
+              <button aria-pressed="false" value="both">Les deux</button>
+            </div>
+          </div>
+          <div class="field"><span>Jeux à inclure</span>
+            <div class="pills" role="group" aria-label="Jeux à inclure" data-source-scope>
+              <button aria-pressed="true" value="all">Tous</button>
+              <button aria-pressed="false" value="three">3 sources</button>
+              <button aria-pressed="false" value="pair">GT + Twitch</button>
+              <button aria-pressed="false" value="reliable">YouTube fiable</button>
+            </div>
+          </div>
+          <label class="field"><span>Rechercher un jeu</span>
+            <input type="search" data-source-search placeholder="Fortnite, PUBG…" autocomplete="off">
+          </label>
+          <label class="field"><span>Trier par</span>
+            <select data-source-sort>
+              <option value="hours">Volume Twitch</option>
+              <option value="gtWebVsTwitch">Écart GT Web / Twitch</option>
+              <option value="youtubeVsTwitch">Écart YT / Twitch</option>
+              <option value="name">Nom</option>
+            </select>
+          </label>
+          <span class="controls-note" role="status" data-source-count></span>
+        </div>
+        <figure class="plot" data-source-overview>
+          <div class="row">
+            <h3>Écart en mois par rapport au pic Twitch</h3>
+            <div class="legend" data-source-key></div>
+          </div>
+          <p class="hint">Seuls les jeux avec au moins un écart mesurable figurent ici. Les pics GT hors fenêtre sont exclus des écarts. Survolez une ligne pour lire les dates.</p>
+          <div class="canvas" data-chart-sources></div>
+        </figure>
+        <div class="row source-heading">
+          <h2>Les pics par jeu</h2>
+          <label class="switch"><input type="checkbox" data-source-composite> Afficher l’indice combiné 0–100</label>
+        </div>
+        <p class="note">La période commence à la date de validité du jeu ou, à défaut, jusqu’à {{ state.triSource.monthsBeforeFirst }} mois avant sa première apparition sur Twitch. Les interruptions indiquent les mois sans observation.</p>
+        <p class="note">L’indice combiné donne le même poids aux séries ayant un pic dans la période parmi GT Web, Twitch et l’attention YouTube. Seuls les mois où toutes ces séries sont observées entrent dans la moyenne. Son maximum est ramené à 100. GT YouTube reste à part pour ne compter Google Trends qu’une fois.</p>
+        <div class="compare" data-source-cards></div>
+      </div>
+    </section>
+  </div>
+
   <div class="panel" id="p-jeux" role="tabpanel" aria-labelledby="t-jeux" tabindex="-1">
     <section class="band" aria-labelledby="h-roster">
       <h2 id="h-roster">Les jeux de l'étude</h2>
@@ -364,10 +428,12 @@
   <div class="panel" id="p-donnees" role="tabpanel" aria-labelledby="t-donnees" tabindex="-1">
     <section class="band" aria-labelledby="h-export">
       <h2 id="h-export">Télécharger les données</h2>
-      <p class="note">Ces cinq tables CSV sont générées à la demande. La table d’analyse rapproche Twitch et YouTube par jeu, année et mois. Les données confidentielles de la matrice restent en local.</p>
+      <p class="note">Ces sept tables CSV sont générées à la demande. La table d’analyse rapproche Twitch et YouTube par jeu, année et mois. Les données confidentielles de la matrice restent en local.</p>
       <div class="downloads">
         {% for file, title, description in [
           ('joined.csv', 'Table d’analyse', 'Audience Twitch et attention YouTube, mois par mois et jeu par jeu.'),
+          ('tri_source_month.csv', 'Trois sources', 'Valeurs mensuelles, indices de 0 à 100 et indice combiné sur la période de comparaison de chaque jeu.'),
+          ('google_trends_game_month.csv', 'Google Trends', 'Historique complet des recherches sur le Web et sur YouTube, par jeu et par mois.'),
           ('yt_game_month.csv', 'Attention YouTube', 'Indices mensuels, méthodes d’estimation et activité des chaînes.'),
           ('twitch_game_month.csv', 'Audience Twitch', 'Heures regardées par jeu et par mois, après application des dates de validité.'),
           ('twitch_game_shape.csv', 'Cycles Twitch', 'Montée, demi-vie durable, présence après le pic et indicateurs de censure.'),

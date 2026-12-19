@@ -223,6 +223,40 @@ progress::-moz-progress-bar { background: var(--signal); }
 .tip-r b { margin-left: auto; padding-left: 8px; color: var(--ink); text-align: right; }
 .tip-r i { width: 10px; height: 3px; align-self: center; flex: none; }
 
+/* Three-source peaks */
+[data-source-tools] .controls { gap: 12px; }
+[data-source-tools] .pills button { padding-inline: 9px; }
+[data-source-search] { max-width: 180px; }
+[data-chart-sources] {
+  margin-top: 14px;
+  overflow: auto;
+  max-height: min(62vh, 570px);
+  scrollbar-gutter: stable;
+  border-top: 1px solid var(--rule-soft);
+}
+[data-chart-sources] svg { min-width: 340px; }
+.offset-axis { position: sticky; top: 0; background: var(--paper-sunk); z-index: 1; font-weight: 600; }
+.offset-axis text { fill: var(--ink); font-size: 12px; }
+.offset-row { cursor: help; }
+.offset-row:hover .heat-row-bg, .offset-row:focus .heat-row-bg { opacity: .6; }
+.offset-row text { font-size: 12px; }
+.offset-row text:nth-of-type(2) { font-size: 10.5px; }
+.offset-key::before {
+  content: ""; width: 10px; height: 10px; background: var(--mark);
+  border: 2px solid var(--mark); border-radius: 50%;
+}
+.offset-key.gtYoutube::before { border-radius: 1px; transform: rotate(45deg); width: 9px; height: 9px; }
+.offset-key.provisional::before { background: var(--paper); }
+.source-heading { margin-top: 36px; }
+[data-source-cards] .legend { gap: 6px 14px; }
+[data-source-cards] .legend b, .peak-lags b { color: var(--ink); }
+.peak-lags {
+  display: flex; gap: 6px; flex-wrap: wrap; margin-top: 14px; padding-top: 14px;
+  border-top: 1px solid var(--rule-soft); color: var(--ink-soft); font-size: .76rem;
+}
+.peak-lags span { background: var(--ground); border-radius: 6px; padding: 4px 8px; }
+.peak-lags b { margin-left: 7px; white-space: nowrap; }
+
 /* Tables and CSV downloads */
 .scroll { overflow: auto; max-height: 72vh; }
 table { border-spacing: 0; width: 100%; font-size: .84rem; }

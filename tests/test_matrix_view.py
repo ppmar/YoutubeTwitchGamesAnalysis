@@ -189,7 +189,10 @@ class TestThePage:
         body = client.get("/").text
         # Hidden in the markup: without JavaScript the page stays one scroll.
         assert '<nav class="tabs" data-tabs hidden' in body
-        for tab in ("t-collecte", "t-twitch", "t-youtube", "t-jeux", "t-matrice", "t-donnees"):
+        for tab in (
+            "t-collecte", "t-twitch", "t-youtube", "t-franchises",
+            "t-sources", "t-jeux", "t-matrice", "t-donnees",
+        ):
             assert f'id="{tab}"' in body
 
     def test_every_tab_points_at_a_panel_that_exists(self, client: TestClient) -> None:
@@ -197,7 +200,7 @@ class TestThePage:
 
         body = client.get("/").text
         controlled = re.findall(r'role="tab" id="t-[a-z]+" aria-controls="(p-[a-z]+)"', body)
-        assert len(controlled) == 7
+        assert len(controlled) == 8
         for panel in controlled:
             assert f'class="panel" id="{panel}"' in body
 

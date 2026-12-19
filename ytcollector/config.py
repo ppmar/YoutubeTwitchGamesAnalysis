@@ -42,6 +42,7 @@ DATA_DIR = _find_dir("data/external", "YTC_DATA_DIR")
 
 TWITCH_GAME_CSV = DATA_DIR / "Twitch_game_data.csv"
 TWITCH_GLOBAL_CSV = DATA_DIR / "Twitch_global_data.csv"
+GOOGLE_TRENDS_CSV = DATA_DIR / "google_trends_game_month.csv"
 TWITCH_CSV_ENCODING = "latin-1"
 
 VALID_ROLES = {"precursor", "leader", "follower", "mode"}

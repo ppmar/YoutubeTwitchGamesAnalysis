@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 import responses
@@ -17,6 +18,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from ytcollector import config
 from ytcollector.quota import PACIFIC
 from ytcollector.web import app as web
 
@@ -58,6 +60,49 @@ class TestEndpoints:
     def test_attention_is_empty_until_the_score_is_built(self, client: TestClient) -> None:
         assert client.get("/api/state").json()["attention"] == []
 
+    def test_three_sources_before_youtube_collection(self, client: TestClient) -> None:
+        tri = client.get("/api/state").json()["triSource"]
+        assert tri["summary"]["totalGames"] == len(tri["games"]) == 39
+        assert tri["summary"]["withGtAndTwitch"] > 0
+        assert tri["summary"]["withAllThree"] == 0
+        for game in tri["games"]:
+            assert "rawSeries" not in game
+            assert not game["series"]["youtube"]
+            assert game["youtubeReliability"]["status"] == "indisponible"
+            for points in game["series"].values():
+                assert all(0 <= value <= 100 for _, value in points)
+                assert all(game["window"]["start"] <= m <= "2024-09" for m, _ in points)
+        games = {g["game_id"]: g for g in tri["games"]}
+        assert games["call-of-duty-warzone"]["window"]["start"] == "2020-03"
+        assert games["rumbleverse"]["peaks"]["gtWebGlobal"] == "2025-08"
+        assert games["rumbleverse"]["peakOutsideWindow"]["gtWeb"]
+        assert games["rumbleverse"]["lags"]["gtWebVsTwitch"] is None
+
+    def test_trends_cache_tracks_missing_replaced_and_moved_csv(
+        self, client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        path = tmp_path / "trends.csv"
+        monkeypatch.setattr(config, "GOOGLE_TRENDS_CSV", path)
+        assert web.trends_frame().empty
+        assert client.get("/api/state").json()["triSource"]["summary"]["withGtAndTwitch"] == 0
+        header = "game_id,year,month,year_month,gt_web,gt_youtube\n"
+        path.write_text(header + "fortnite,2020,4,2020-04,10,0\n", encoding="utf-8")
+        frame = web.trends_frame()
+        assert frame is web.trends_frame() and frame.gt_web[0] == 10
+        assert client.get("/api/state").json()["triSource"]["summary"]["withGtAndTwitch"] == 1
+        replacement = tmp_path / "replacement.csv"
+        replacement.write_text(header + "fortnite,2020,4,2020-04,20,0\n", encoding="utf-8")
+        stamp = path.stat().st_mtime_ns + 2_000_000_000
+        os.utime(replacement, ns=(stamp, stamp))
+        replacement.replace(path)
+        assert web.trends_frame().gt_web[0] == 20
+        replacement.write_text(header + "fortnite,2020,4,2020-04,30,0\n", encoding="utf-8")
+        os.utime(replacement, ns=(stamp, stamp))
+        monkeypatch.setattr(config, "GOOGLE_TRENDS_CSV", replacement)
+        assert web.trends_frame().gt_web[0] == 30
+        replacement.unlink()
+        assert web.trends_frame().empty
+
 
 class TestItNeverSpends:
     @responses.activate
@@ -93,6 +138,8 @@ class TestItNeverSpends:
             web.clear_state_cache()
             assert client.get("/api/state").status_code == 200
             assert client.get("/export/games.csv").status_code == 200
+            assert client.get("/export/google_trends_game_month.csv").status_code == 200
+            assert client.get("/export/tri_source_month.csv").status_code == 200
         finally:
             event.remove(engine, "before_cursor_execute", record)
 
@@ -170,11 +217,39 @@ class TestRuntimeDirectories:
 
 class TestExports:
     def test_every_export_downloads_as_csv(self, client: TestClient) -> None:
-        for name in ("games", "twitch_game_month", "twitch_game_shape", "yt_game_month", "joined"):
+        for name in (
+            "games", "twitch_game_month", "twitch_game_shape", "yt_game_month", "joined",
+            "google_trends_game_month", "tri_source_month",
+        ):
             response = client.get(f"/export/{name}.csv")
             assert response.status_code == 200, name
             assert response.headers["content-type"].startswith("text/csv")
             assert f"{name}.csv" in response.headers["content-disposition"]
+
+    def test_raw_and_indexed_windows(self, client: TestClient) -> None:
+        import csv
+
+        raw = client.get("/export/google_trends_game_month.csv").text.splitlines()
+        assert raw[0] == "game_id,year,month,year_month,gt_web,gt_youtube"
+        assert raw[1].endswith(",")
+        assert any("2026-11" in line for line in raw)
+        body = client.get("/export/tri_source_month.csv").text
+        rows = list(csv.DictReader(body.splitlines()))
+        keys = [(r["game_id"], r["year_month"]) for r in rows]
+        assert keys == sorted(set(keys))
+        assert max(m for _, m in keys) == "2024-09"
+        assert any(r["composite_index"] == "100.0" for r in rows)
+        assert any(r["composite_sources"] == "2" for r in rows)
+        assert all(bool(r["composite_index"]) == (int(r["composite_sources"]) > 0) for r in rows)
+        assert all(r["youtube_index"] == "" for r in rows)
+
+    def test_three_source_export_reuses_dashboard_snapshot(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("YTC_WEB_CACHE_TTL", "300")
+        assert client.get("/api/state").status_code == 200
+        monkeypatch.setattr(web, "collect_state", lambda *_: pytest.fail("unexpected recomputation"))
+        assert client.get("/export/tri_source_month.csv").status_code == 200
 
     def test_shape_export_has_expected_columns(self, client: TestClient) -> None:
         body = client.get("/export/twitch_game_shape.csv").text
@@ -407,6 +482,38 @@ class TestCoverageAndLiveness:
 
 
 class TestDashboard:
+    def test_sources_tab_and_downloads_render_server_side(self, client: TestClient) -> None:
+        head = client.get("/").text.split('<script id="state"')[0]
+        assert 'id="t-sources" aria-controls="p-sources">3 sources</button>' in head
+        assert 'id="p-sources" role="tabpanel" aria-labelledby="t-sources"' in head
+        assert "Jeux comparés</dt><dd><strong>39</strong>" in head
+        assert "Écart médian GT Web / Twitch" in head
+        games = client.get("/api/state").json()["triSource"]["games"]
+        for key in ("gtWebVsTwitch", "gtYoutubeVsTwitch"):
+            count = sum(g["lags"][key] is not None for g in games)
+            cell = head.split(f'data-source-median="{key}">')[1].split("</dd>")[0]
+            assert f"<small>n = {count}</small>" in cell
+        assert 'href="/export/google_trends_game_month.csv"' in head
+        assert 'href="/export/tri_source_month.csv"' in head
+        assert head.count('href="/export/') == 7
+
+    def test_three_source_median_typographic_minus(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        state = client.get("/api/state").json()
+        state["triSource"]["summary"]["medianGtWebVsTwitch"] = -1.5
+        monkeypatch.setattr(web, "get_cached_state", lambda study: state)
+        assert "<strong>−1,5</strong> mois" in client.get("/").text
+
+    def test_three_source_chart_captions_and_badges(self, client: TestClient) -> None:
+        script = client.get("/static/app.js").text
+        for caption in ("← après Twitch", "0 = pic Twitch", "avant Twitch →"):
+            assert caption in script
+        for status in ("YouTube fiable", "YouTube provisoire", "YouTube indisponible"):
+            assert status in script
+        assert "Pic hors fenêtre (" in script
+        assert "GT Web / Twitch" in script and "GT Web → Twitch" not in script
+
     def test_collection_and_exports_are_readable_without_javascript(
         self, client: TestClient
     ) -> None:

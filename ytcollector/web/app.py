@@ -25,7 +25,9 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from ytcollector import config as config_module
 from ytcollector import tables
+from ytcollector import trends as trends_module
 from ytcollector.attention import months_between
 from ytcollector.config import database_url, load_settings, load_study
 from ytcollector.db import readonly_session_scope
@@ -55,7 +57,8 @@ LEADERS = ["fortnite", "call-of-duty-warzone", "apex-legends", "pubg"]
 DEFAULT_CACHE_TTL = 300.0
 STALL_AFTER_HOURS = 36.0
 _state_cache_lock = threading.Lock()
-_state_cache: dict[tuple[str, str, bool], tuple[float, dict[str, Any]]] = {}
+TrendsVersion = tuple[str, int | None]
+_state_cache: dict[tuple[str, str, bool], tuple[float, TrendsVersion, dict[str, Any]]] = {}
 
 
 def _cache_ttl() -> float:
@@ -70,23 +73,25 @@ def clear_state_cache() -> None:
     """Drop the in-process state cache (used by tests)."""
     with _state_cache_lock:
         _state_cache.clear()
+        _cached_trends_frame.cache_clear()
 
 
 def get_cached_state(study: str) -> dict[str, Any]:
     """Return ``collect_state`` from a short TTL cache, reading in rollback-only mode."""
     ttl = _cache_ttl()
     key = (database_url(), study, matrix_view.is_enabled())
+    version = _trends_version()
     if ttl > 0:
         now = time.monotonic()
         with _state_cache_lock:
             entry = _state_cache.get(key)
-            if entry is not None and (now - entry[0]) < ttl:
-                return entry[1]
+            if entry is not None and entry[1] == version and (now - entry[0]) < ttl:
+                return entry[2]
     with readonly_session_scope() as session:
         state = collect_state(session, study)
     if ttl > 0:
         with _state_cache_lock:
-            _state_cache[key] = (time.monotonic(), state)
+            _state_cache[key] = (time.monotonic(), version, state)
     return state
 
 app = FastAPI(title="Collecteur Procom", docs_url=None, redoc_url=None)
@@ -167,6 +172,23 @@ def current_study() -> str:
 def twitch_frame() -> Any:
     """The Twitch export, parsed once per process rather than per request."""
     return load_twitch_months()
+
+
+def _trends_version() -> TrendsVersion:
+    path = config_module.GOOGLE_TRENDS_CSV.resolve()
+    try:
+        return str(path), path.stat().st_mtime_ns
+    except FileNotFoundError:
+        return str(path), None
+
+
+@lru_cache(maxsize=1)
+def _cached_trends_frame(path: str, mtime_ns: int | None) -> Any:
+    return trends_module.load_google_trends(Path(path))
+
+
+def trends_frame() -> Any:
+    return _cached_trends_frame(*_trends_version())
 
 
 def next_quota_reset(now: datetime | None = None) -> datetime:
@@ -627,6 +649,11 @@ def collect_state(session: Session, study: str) -> dict[str, Any]:
         dataset_last_month=twitch_window["last"],
         thresholds=reliability_thresholds,
     )
+    tri_source = trends_module.build_tri_source(
+        roster, series, attention, reliability, trends_frame(), twitch_window,
+        months_before_first=config.months_before_first,
+        reliability_thresholds=reliability_thresholds,
+    )
     cohort = cohort_stage.cohort_status(session)
 
     last_activity = session.scalar(
@@ -774,6 +801,7 @@ def collect_state(session: Session, study: str) -> dict[str, Any]:
         "shape": shape,
         "restOfGenre": rest,
         "franchises": franchises,
+        "triSource": tri_source,
         "attention": attention,
         "reliability": reliability,
         "reliabilityThresholds": reliability_thresholds,
@@ -787,6 +815,8 @@ def api_state() -> JSONResponse:
 
 
 EXPORTS = {
+    "google_trends_game_month": "Recherches Google Trends sur le Web et sur YouTube.",
+    "tri_source_month": "Valeurs et indices mensuels des trois sources par jeu.",
     "yt_game_month": "Le résultat : score d'attention et agrégats mensuels par jeu.",
     "games": "Les jeux de l'étude et leurs agrégats Twitch.",
     "twitch_game_month": "Twitch replié à une ligne par jeu et par mois.",
@@ -796,9 +826,18 @@ EXPORTS = {
 
 
 def _export_frame(session: Session, study: str, name: str) -> Any:
-    """Build one export as a DataFrame. Everything is derived, nothing is cached."""
+    """Build one read-only export, reusing the dashboard snapshot where applicable."""
     import pandas as pd
     from sqlalchemy import select as sa_select
+
+    if name == "google_trends_game_month":
+        return trends_frame()
+
+    if name == "tri_source_month":
+        state = get_cached_state(study)
+        return trends_module.tri_source_export_frame(
+            state["triSource"], trends_frame(), state["series"], state["attention"]
+        )
 
     if name == "games":
         return tables.games_frame(session, study)
@@ -903,6 +942,9 @@ def serve(host: str = "0.0.0.0", port: int | None = None) -> None:
     """Run the server. Railway supplies the port in ``PORT``."""
     import uvicorn
 
+    # Parse the two static datasets once before accepting the first dashboard request.
+    twitch_frame()
+    trends_frame()
     uvicorn.run(
         app,
         host=host,

@@ -243,7 +243,8 @@
       }
       const d = segment.map(([m, v]) => x(m) + "," + y(v)).join(" L");
       drawing.append(svg("path", {
-        d: "M" + d, fill: "none", stroke: item.color, opacity, "stroke-width": 2.2,
+        d: "M" + d, fill: "none", stroke: item.color, opacity: opacity * (item.opacity ?? 1),
+        "stroke-width": item.weight ?? 2.2,
         "stroke-dasharray": item.dash, "stroke-linecap": "round", "stroke-linejoin": "round"
       }));
     };
@@ -254,7 +255,7 @@
         draw(segment.filter(([m]) => m >= windowRange.end), 0.35);
       } else draw(segment, 1);
     }
-    if (item.peak && item.values.has(item.peak)) {
+    if (item.peak && item.values.has(item.peak) && !item.peakGuide) {
       drawing.append(svg("circle", {cx: x(item.peak), cy: y(item.values.get(item.peak)), r: 4.5,
         fill: item.color, stroke: ink("--paper"), "stroke-width": 1.5}));
     }
@@ -276,6 +277,10 @@
     items.forEach(item => {
       item.values = new Map(item.points);
       const key = legendItem(item, interactive);
+      if (item.peakGuide) {
+        const prefix = item.censored ? "maximum local · " : "";
+        key.append(el("b", null, item.peak ? prefix + monthLabel(item.peak) : "sans pic"));
+      }
       if (interactive) {
         key.setAttribute("aria-pressed", "true");
         key.addEventListener("click", () => {
@@ -315,7 +320,23 @@
           label(left - 8, y(v) + 4, interactive ? hours(v) : n(v), "end"));
       }
       dates(drawing, scale, height - 6, right - left);
+      for (const item of shown) {
+        if (!item.peakGuide || !item.peak) continue;
+        const px = x(item.peak);
+        drawing.append(svg("line", {x1: px, x2: px, y1: y(top), y2: bottom,
+          stroke: item.color, "stroke-dasharray": "2 3", opacity: 0.55}));
+      }
       shown.forEach(item => trace(drawing, item, x, y, commonWindow));
+      // Concentric rings keep coincident peaks legible at the same date.
+      const rings = new Map();
+      for (const item of shown) {
+        if (!item.peakGuide || !item.peak) continue;
+        const count = rings.get(item.peak) || 0;
+        rings.set(item.peak, count + 1);
+        drawing.append(svg("circle", {cx: x(item.peak), cy: y(top), r: 3 + count * 2.5,
+          fill: count ? "none" : item.censored ? ink("--paper") : item.color,
+          stroke: item.color, "stroke-width": 1.8}));
+      }
       if (bars) {
         const w = Math.min(14, (step || 18) * 0.78);
         drawing.append(label(left - 8, baseline - 8, "A", "end"),
@@ -637,6 +658,220 @@
       }
       box.replaceChildren(drawing);
     });
+  }
+
+  /* ---- comparable peaks ------------------------------------------------- */
+
+  const signals = {
+    gtWeb: {name: "GT Web", color: ink("--s3"), lag: "gtWebVsTwitch"},
+    gtYoutube: {name: "GT YouTube", color: ink("--s4"), dash: "6 4", lag: "gtYoutubeVsTwitch"},
+    twitch: {name: "Twitch", color: ink("--s2")},
+    youtube: {name: "Attention YouTube", color: ink("--s1"), lag: "youtubeVsTwitch"},
+    composite: {name: "Indice combiné", color: ink("--ink"), opacity: 0.57, weight: 3.5}
+  };
+  const isReliable = game => game.youtubeReliability?.status === "fiable";
+  const youtubeBadge = game => isReliable(game) ? "YouTube fiable"
+    : game.youtubeReliability?.status === "provisoire" ? "YouTube provisoire" : "YouTube indisponible";
+  const outsideNotice = (game, key) => "Pic hors fenêtre (" + game.peaks[key + "Global"] + ")";
+  const signed = value => (value > 0 ? "+" : value < 0 ? "−" : "") + n(Math.abs(value));
+
+  function sourceReadout(games) {
+    $("[data-source-total] strong").textContent = n(games.length);
+    $("[data-source-three] strong").textContent = n(games.filter(g => g.hasAllThree).length);
+    for (const cell of document.querySelectorAll("[data-source-median]")) {
+      const values = games.map(g => g.lags[cell.dataset.sourceMedian])
+        .filter(value => value != null).sort((a, b) => a - b);
+      const size = values.length, mid = Math.floor(size / 2);
+      if (size) {
+        const median = size % 2 ? values[mid] : (values[mid - 1] + values[mid]) / 2;
+        cell.replaceChildren(el("strong", null, signed(median)), " mois");
+      } else cell.textContent = "Indisponible";
+      cell.append(el("small", null, "n = " + n(size)));
+    }
+  }
+
+  function peakOverview(box, games, keys) {
+    const lag = (game, key) => game.lags[signals[key].lag];
+    const rows = games.filter(g => keys.some(k => lag(g, k) != null));
+    if (!rows.length) {
+      box.replaceChildren(el("p", "hint", "Aucune paire de pics à comparer pour cette sélection."));
+      return;
+    }
+    const width = Math.max(340, box.clientWidth);
+    const left = Math.max(140, Math.min(195, width * 0.37)), right = width - 20;
+    const max = Math.max(1, ...rows.flatMap(g => keys.map(k => Math.abs(lag(g, k)))));
+    const step = [1, 2, 3, 6, 12, 24, 36, 48, 60, 120].find(s =>
+      Math.ceil(max / s) <= Math.max(1, Math.floor((right - left) / 90))) || max;
+    const limit = Math.ceil(max / step) * step;
+    const x = value => left + (value + limit) * (right - left) / (2 * limit);
+    const compact = right - left < 300, tickY = compact ? 56 : 37;
+    const axis = svg("svg", {viewBox: "0 0 " + width + " " + (tickY + 10),
+      class: "offset-axis", "aria-hidden": true});
+    axis.append(label(5, tickY, "Jeu", "start"),
+      label(left, 16, "← après Twitch", "start"),
+      label(x(0), compact ? 34 : 16, "0 = pic Twitch"),
+      label(right, 16, "avant Twitch →", "end"));
+    const pitch = 46, height = rows.length * pitch;
+    const drawing = canvas(width, height, "Écarts de pics en mois. Une valeur positive indique une avance sur Twitch.");
+    for (let v = -limit; v <= limit; v += step) {
+      axis.append(label(x(v), tickY, signed(v)));
+      drawing.append(svg("line", {x1: x(v), x2: x(v), y1: 0, y2: height,
+        stroke: ink(v ? "--rule-soft" : "--s2"), "stroke-width": v ? 1 : 2}));
+    }
+    rows.forEach((game, i) => {
+      const y = (i + 0.5) * pitch;
+      const row = svg("g", {class: "offset-row"});
+      const length = Math.floor((left - 24) / 7);
+      const name = game.name.length > length ? game.name.slice(0, length - 1) + "…" : game.name;
+      row.append(svg("rect", {x: 0, y: i * pitch, width, height: pitch, class: "heat-row-bg"}),
+        label(5, y - 2, name, "start"),
+        label(5, y + 13, youtubeBadge(game), "start"));
+      const present = keys.filter(k => lag(game, k) != null);
+      const positions = present.map(k => x(lag(game, k)));
+      const crowded = positions.some((p, j) => positions.slice(j + 1).some(q => Math.abs(p - q) < 12));
+      const details = [["Pic Twitch", monthLabel(game.peaks.twitch), signals.twitch.color]];
+      const marks = present.map((key, j) => {
+        const dx = lag(game, key), cx = positions[j];
+        const cy = crowded ? y + (j - (present.length - 1) / 2) * 10 : y;
+        const provisional = key === "youtube" && !isReliable(game);
+        const color = provisional ? ink("--s-other") : signals[key].color;
+        row.append(svg("line", {x1: x(0), x2: cx, y1: cy, y2: cy,
+          stroke: color, "stroke-width": 2, opacity: 0.55}));
+        details.push([signals[key].name, monthLabel(game.peaks[key]) + " · " + signed(dx) + " mois", color]);
+        const attrs = {stroke: color, "stroke-width": 2, fill: provisional ? ink("--paper") : color};
+        return key === "gtYoutube"
+          ? svg("rect", {...attrs, x: cx - 3, y: cy - 3, width: 6, height: 6,
+            transform: "rotate(45 " + cx + " " + cy + ")"})
+          : svg("circle", {...attrs, cx, cy, r: 3.7});
+      });
+      row.append(svg("circle", {cx: x(0), cy: y, r: 3, fill: signals.twitch.color}), ...marks);
+      for (const key of keys) {
+        if (game.peakOutsideWindow[key]) details.push([signals[key].name, outsideNotice(game, key)]);
+      }
+      details.push(["Collecte", youtubeBadge(game)]);
+      inspectMark(row, game.name, details);
+      drawing.append(row);
+    });
+    box.replaceChildren(axis, drawing);
+  }
+
+  function sourceCard(game, keys) {
+    const card = el("article", "card");
+    const head = el("div", "row");
+    const reliable = isReliable(game);
+    head.append(el("h3", null, game.name),
+      el("span", reliable ? "badge reliable" : "badge", youtubeBadge(game)));
+    card.append(head);
+    const range = game.window;
+    if (range.start && range.end) {
+      card.append(el("p", "subtitle", monthLabel(range.start) + " – " + monthLabel(range.end)));
+    }
+    if (!reliable) card.append(el("p", "reason", "YouTube · " +
+      (game.youtubeReliability?.limitingReason || "fiabilité indéterminée")));
+    const items = keys.filter(key => game.series[key].length).map(key => ({
+      ...signals[key], points: game.series[key], peak: game.peaks[key], peakGuide: true,
+      censored: game.peakOutsideWindow[key],
+      ...(key === "youtube" && !reliable ? {dash: "3 4", color: ink("--s-other")} : {})
+    }));
+    const box = el("div", "canvas");
+    card.append(box);
+    if (items.length) {
+      monthlyChart(box, items, {title: game.name + ", indices sur 100", commonWindow: range});
+    } else {
+      box.append(el("p", "hint", "Aucune observation pour cette sélection."));
+    }
+    const chips = el("div", "peak-lags");
+    for (const [key, title] of [
+      ["gtWebVsTwitch", "GT Web / Twitch"], ["gtYoutubeVsTwitch", "GT YT / Twitch"],
+      ["youtubeVsTwitch", "YouTube / Twitch"], ["gtYoutubeVsYoutube", "GT YT / YT"]
+    ]) {
+      const value = game.lags[key];
+      if (value == null) continue;
+      const chip = el("span", null, title);
+      chip.append(el("b", null, signed(value) + " mois"));
+      chips.append(chip);
+    }
+    if (chips.childElementCount) card.append(chips);
+    for (const key of ["gtWeb", "gtYoutube"]) {
+      if (game.peakOutsideWindow[key]) {
+        card.append(el("p", "hint", signals[key].name + " · " + outsideNotice(game, key)));
+      }
+    }
+    if (keys.includes("composite")) {
+      const voters = ["gtWeb", "twitch", "youtube"].filter(key => game.peaks[key]);
+      const total = new Set(voters.flatMap(key => game.series[key].map(([m]) => m))).size;
+      const common = game.series.composite.length;
+      const note = common ? common + " mois sur " + total : "aucun mois commun";
+      const members = voters.map(key => signals[key].name).join(", ");
+      const provisional = common && voters.includes("youtube") && !reliable;
+      card.append(el("p", "hint", "Indice combiné · " + note +
+        (common ? " (" + members + ")" : "") +
+        (provisional ? " · inclut YouTube provisoire" : "")));
+    }
+    return card;
+  }
+
+  function renderSources() {
+    const tools = $("[data-source-tools]"), grid = $("[data-source-cards]");
+    const search = $("[data-source-search]"), sort = $("[data-source-sort]");
+    const composite = $("[data-source-composite]"), overview = $("[data-chart-sources]");
+    const all = state.triSource.games;
+    let gt = "gtWeb", scope = "all", selected = [], keys = [], cards = new Map();
+    register(overview, () => peakOverview(overview, selected, keys));
+
+    function apply() {
+      dismiss();
+      const query = search.value.trim().toLowerCase();
+      selected = all.filter(g => {
+        if (!(g.name + " " + g.game_id).toLowerCase().includes(query)) return false;
+        if (scope === "three") return g.hasAllThree;
+        if (scope === "pair") return g.peaks.gtWeb && g.peaks.twitch;
+        if (scope === "reliable") return g.series.youtube.length && isReliable(g);
+        return true;
+      });
+      const rank = g => sort.value === "hours" ? g.hours : g.lags[sort.value] ?? -Infinity;
+      selected.sort((a, b) => (sort.value === "name" ? 0 : rank(b) - rank(a))
+        || a.name.localeCompare(b.name, "fr"));
+      $("[data-source-count]").textContent = selected.length + " sur " + all.length + " jeux";
+      sourceReadout(selected);
+      $("[data-source-overview]").hidden = !selected.length;
+      delete overview.dataset.width;
+      grid.replaceChildren(...selected.map(g => cards.get(g.game_id)));
+      if (!selected.length) grid.append(el("p", "empty", "Aucun jeu ne correspond aux filtres."));
+      requestAnimationFrame(repaintAll);
+    }
+
+    function rebuild() {
+      for (const card of cards.values()) charts.delete(card.querySelector(".canvas"));
+      keys = gt === "both" ? ["gtWeb", "gtYoutube"] : [gt];
+      keys.push("youtube");
+      const legend = $("[data-source-key]");
+      legend.replaceChildren();
+      for (const key of [...keys, "provisional"]) {
+        const item = el("span", "offset-key " + key, signals[key]?.name || "YouTube provisoire");
+        item.style.setProperty("--mark", signals[key]?.color || ink("--s-other"));
+        legend.append(item);
+      }
+      const active = [...keys, "twitch"];
+      if (composite.checked) active.push("composite");
+      cards = new Map(all.map(game => [game.game_id, sourceCard(game, active)]));
+      apply();
+    }
+
+    function pills(group, change) {
+      const buttons = group.querySelectorAll("button");
+      buttons.forEach(button => button.addEventListener("click", () => {
+        buttons.forEach(b => b.setAttribute("aria-pressed", String(b === button)));
+        change(button.value);
+      }));
+    }
+    pills($("[data-source-gt]"), value => { gt = value; rebuild(); });
+    pills($("[data-source-scope]"), value => { scope = value; apply(); });
+    search.addEventListener("input", apply);
+    sort.addEventListener("change", apply);
+    composite.addEventListener("change", rebuild);
+    tools.hidden = false;
+    rebuild();
   }
 
   /* ---- roster ---------------------------------------------------------- */
@@ -1101,6 +1336,7 @@
         if (panels[i]) panels[i].hidden = !on;
       });
       if (id === "t-matrice" && !matrix.asked) { matrix.asked = true; loadMatrix(); }
+      if (id === "t-sources" && $("[data-source-tools]").hidden) renderSources();
       // The panel was hidden until now, so its charts could not measure
       // themselves; they draw at the size they actually have.
       repaintAll();
